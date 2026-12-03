@@ -29,6 +29,8 @@ spec = PluginSpec(
     api_version=2,
     permissions=(),
     network="outbound",
-    lifecycle="always",
-    memory_mb=192,
+    # Sleeps when idle; opening it, its tile (hourly) or a voice question wakes it.
+    lifecycle="on_demand",
+    wake_every=3600,
+    memory_mb=128,
 )

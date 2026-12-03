@@ -22,6 +22,8 @@ log = logging.getLogger(__name__)
 state = app_state("petkit")
 MAX_AGE = 300
 COOLDOWN = 120
+# Don't make readers wait on PETKIT again right after a failed attempt.
+RETRY_AFTER = 30
 
 
 def can_control(mode):
@@ -79,6 +81,14 @@ def poll():
         "binding": key, "devices": devices, "updated_at": timezone.now().timestamp(),
         "attempted_at": timezone.now().timestamp(), "error": "",
     })
+
+
+def needs_sync():
+    saved = _saved()
+    now = timezone.now().timestamp()
+    updated, attempted = saved.get("updated_at"), saved.get("attempted_at")
+    return ((updated is None or now - updated > MAX_AGE)
+            and (attempted is None or now - attempted > RETRY_AFTER))
 
 
 def snapshot():

@@ -1,9 +1,12 @@
 from bdh_sdk import INFO, Status
 
+from . import worker
 from .service import snapshot
 
 
 def status(mode=None):
+    # The hub's hook timeout is 5.5 s, including the wake.
+    worker.refresh(3.5)
     current = snapshot()
     device = current["device"]
     if current["error"] or current["stale"] or device is None:

@@ -14,6 +14,8 @@ log = logging.getLogger(__name__)
 _wake = threading.Event()
 _start_lock = threading.Lock()
 _started = False
+_synced = threading.Condition()
+_ticks = 0
 
 
 def should_start(argv=None):
@@ -54,6 +56,28 @@ def tick():
             log.error("PETKIT could not publish the sync error (%s)", type(cache_exc).__name__)
     finally:
         close_old_connections()
+        _done()
+
+
+def _done():
+    global _ticks
+    with _synced:
+        _ticks += 1
+        _synced.notify_all()
+
+
+def refresh(timeout):
+    """Wait up to ``timeout`` seconds for a sync when the cached status is out of date.
+
+    The app sleeps when idle, so the first page, tile or voice question after a
+    wake would otherwise only see the snapshot from before it slept.
+    """
+    if not _started or timeout <= 0 or not service.needs_sync():
+        return
+    with _synced:
+        seen = _ticks
+        _wake.set()
+        _synced.wait_for(lambda: _ticks > seen, timeout)
 
 
 def _loop():
