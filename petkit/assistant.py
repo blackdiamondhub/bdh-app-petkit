@@ -1,0 +1,57 @@
+from bdh_sdk import ADMIN_ONLY, ALL_MODES
+from bdh_sdk.tools import Tool, ToolError, ToolResult, validate_args
+
+from . import service
+
+
+def tools(mode=None):
+    return [
+        Tool("feeder_status", "Feeder status",
+             "Read PETKIT feeder connectivity, food-low warning and freshness. "
+             "Dispensing is not proof that a pet has eaten.", modes=ALL_MODES, readonly=True),
+        Tool("next_meal", "Next scheduled meal",
+             "Read the next meal from the PETKIT device schedule, in the feeder's timezone.",
+             modes=ALL_MODES, readonly=True),
+        Tool("feeding_history", "Feeding history",
+             "Read recent cloud feeding records and unconfirmed hub requests. Never infer eating.",
+             modes=ALL_MODES, readonly=True),
+        Tool("prepare_feed", "Prepare feeding confirmation",
+             "Prepare 1 to 5 portions for the selected Fresh Element Solo. Does NOT dispense. "
+             "Show the confirmation on screen and ask the user to tap Confirm. "
+             "Never say the pet was fed or retry an uncertain request.",
+             params={"properties": {"portions": {"type": "integer", "minimum": 1, "maximum": 5}},
+                     "required": ["portions"]},
+             modes=ALL_MODES if service.can_control("guest") else ADMIN_ONLY),
+    ]
+
+
+def run_tool(tool_id, args, mode=None):
+    tool = next((tool for tool in tools(mode) if tool.id == tool_id), None)
+    if tool is None or mode not in tool.modes:
+        raise ToolError("This tool is not available in your current mode.")
+    args = validate_args(tool.params, args)
+    try:
+        if tool_id == "prepare_feed":
+            draft = service.prepare_feed(args["portions"], mode)
+            return ToolResult(
+                answer="A feeding draft is ready, not sent. Ask the user to tap Confirm on the screen. "
+                       "If no screen can show it, no feeding will happen.",
+                show=f"/confirm/{draft.pk}/",
+            )
+        current = service.snapshot()
+        device = current["device"]
+        if current["error"] or current["stale"] or device is None:
+            return current["error"] or "PETKIT status is unavailable."
+        if tool_id == "next_meal":
+            meal = device["next_meal"]
+            return (f'Next meal: {meal["date"]} at {meal["time"]}, {meal["amount"]}, '
+                    f'{device["timezone"]}. This is a schedule, not a dispensing confirmation.'
+                    if meal else "No upcoming meal is listed in the PETKIT schedule.")
+        if tool_id == "feeding_history":
+            return {"records": device["history"][:5], "hub_requests": service.recent_actions()[:3],
+                    "note": "Accepted and unconfirmed requests do not prove dispensing or eating."}
+        online = {True: "online", False: "offline", None: "connectivity unknown"}[device["online"]]
+        food = {True: "Food is low.", False: "Food-low sensor is clear.", None: "Food level is unknown."}[device["food_low"]]
+        return f'{device["name"]} ({device["model"]}) is {online}. {food} This does not indicate whether food was eaten.'
+    except service.AppError as exc:
+        raise ToolError(str(exc)) from None

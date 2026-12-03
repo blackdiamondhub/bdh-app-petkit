@@ -1,0 +1,284 @@
+"""Shared policy, cached status and durable one-use confirmations."""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+from datetime import timedelta
+
+from bdh_sdk import ADMIN, ALL_MODES
+from bdh_sdk.settings import as_bool
+from bdh_sdk.storage import app_state
+from django.conf import settings
+from django.db import OperationalError, close_old_connections, transaction
+from django.utils import timezone
+
+from . import cloud, config, domain
+from .errors import AppError, Conflict, PermissionDenied, Unavailable
+from .models import ActionDraft, DeviceGate
+
+log = logging.getLogger(__name__)
+state = app_state("petkit")
+MAX_AGE = 300
+COOLDOWN = 120
+
+
+def can_control(mode):
+    if mode == ADMIN:
+        return True
+    if mode not in ALL_MODES:
+        return False
+    try:
+        return as_bool(config.setting("guest_control", False))
+    except ValueError:
+        raise Unavailable("Guest feeding settings are invalid. Ask an admin to review them.") from None
+
+
+def binding(current=None):
+    return hmac.new(settings.SECRET_KEY.encode(), json.dumps(
+        cloud.credentials() if current is None else current,
+    ).encode(), hashlib.sha256).hexdigest()
+
+
+def selected_id():
+    return str(config.setting("device_id", "") or "")
+
+
+def _saved():
+    saved = state.get("snapshot", {})
+    return saved if saved.get("binding") == binding() else {}
+
+
+def device_choices():
+    saved = _saved()
+    choices = [("", "Select a discovered feeder")]
+    choices.extend((item["public"]["id"], f'{item["public"]["name"]} - {item["public"]["model"]}')
+                   for item in saved.get("devices", []))
+    selected = selected_id()
+    if selected and selected not in {value for value, _ in choices}:
+        choices.append((selected, "Previously selected feeder (not currently discovered)"))
+    return choices
+
+
+def poll():
+    current = cloud.credentials()
+    key = binding(current)
+    if not all(current[:2]):
+        state.set("snapshot", {"binding": key, "error": "Connect your PETKIT account in hub admin settings."})
+        return
+    previous = _saved()
+    try:
+        devices = cloud.bridge.call(cloud.read, current)
+    except cloud.CloudError as exc:
+        log.warning("PETKIT sync unavailable (%s)", type(exc).__name__)
+        state.set("snapshot", {**previous, "binding": key, "error": str(exc),
+                               "attempted_at": timezone.now().timestamp()})
+        return
+    state.set("snapshot", {
+        "binding": key, "devices": devices, "updated_at": timezone.now().timestamp(),
+        "attempted_at": timezone.now().timestamp(), "error": "",
+    })
+
+
+def snapshot():
+    current = cloud.credentials()
+    saved = _saved()
+    updated = saved.get("updated_at")
+    age = max(0, timezone.now().timestamp() - updated) if updated is not None else None
+    stale = age is None or age > MAX_AGE or bool(saved.get("error"))
+    selected = selected_id()
+    device = next((item["public"] for item in saved.get("devices", []) if item["public"]["id"] == selected), None)
+    error = saved.get("error") or ""
+    if not all(current[:2]):
+        error = "Connect your PETKIT account in hub admin settings."
+    elif not saved:
+        error = "Waiting for PETKIT discovery. Account setup and feeder selection are in hub admin settings."
+    elif not selected:
+        error = "Choose a discovered feeder in hub admin settings."
+    elif not device:
+        error = error or "The selected feeder was not returned by PETKIT. Check its sharing permissions."
+    elif stale:
+        error = error or "This status is out of date. Controls are unavailable until PETKIT syncs."
+    return {
+        "configured": bool(all(current[:2])), "device": device,
+        "updated_at": updated, "stale": stale, "error": error,
+    }
+
+
+def _usable(mode, kind):
+    if mode not in ALL_MODES or (kind == "plan" and mode != ADMIN) or not can_control(mode):
+        raise PermissionDenied("Admin access is required." if kind == "plan" else
+                               "Feeding is not permitted. Ask an admin to review guest feeding settings.")
+    current = snapshot()
+    device = current["device"]
+    if current["stale"] or current["error"] or device is None:
+        raise Unavailable(current["error"] or "Wait for a complete PETKIT update.")
+    if not device["supported"]:
+        raise AppError(device["control_note"])
+    if kind == "feed" and not device["can_feed"]:
+        raise Unavailable(device["control_note"])
+    if kind == "plan" and (device["online"] is not True or not device["plan_editable"]):
+        raise Unavailable("This feeder's schedule cannot be edited safely here. Use the PETKIT app.")
+    return device
+
+
+def prepare_feed(count, mode, actor=""):
+    if type(count) is not int or count not in range(1, 6):
+        raise AppError("Choose 1 to 5 portions.")
+    device = _usable(mode, "feed")
+    return _new_draft("feed", device, {"portions": count}, mode, actor,
+                      f'Feed {device["name"]}: {count} portion{"s" if count != 1 else ""}')
+
+
+def prepare_plan(change, expected_revision, mode, actor=""):
+    device = _usable(mode, "plan")
+    if expected_revision != device["plan_revision"]:
+        raise Conflict("The schedule has changed. Reload it before editing.")
+    saved = next(item for item in _saved()["devices"] if item["public"]["id"] == device["id"])
+    try:
+        domain.apply_change(saved["plan"]["feedDailyList"], change)
+    except domain.InvalidPlan as exc:
+        raise AppError(str(exc)) from None
+    day = domain.DAY_NAMES[change["day"] - 1]
+    operation = change["operation"]
+    if operation == "pause":
+        summary = f'{"Pause" if change["paused"] else "Resume"} {day} meals'
+    elif operation == "remove":
+        summary = f'Remove {day} meal at {domain.clock_time(change["original_seconds"])}'
+    else:
+        summary = f'{operation.title()} {day} meal: {change["time"]}, {change["portions"]} portions'
+    return _new_draft("plan", device, {"change": change, "revision": expected_revision},
+                      mode, actor, summary)
+
+
+def _new_draft(kind, device, payload, mode, actor, summary):
+    return ActionDraft.objects.create(
+        kind=kind, device_id=device["id"], model=device["model_code"], binding=binding(),
+        mode=mode, actor=actor, payload=payload, summary=summary[:240],
+        expires_at=timezone.now() + timedelta(minutes=3),
+    )
+
+
+def get_draft(draft_id, mode, actor=""):
+    try:
+        draft = ActionDraft.objects.get(pk=draft_id)
+    except ActionDraft.DoesNotExist:
+        raise AppError("Confirmation not found.") from None
+    if draft.mode != mode or (draft.actor and draft.actor != actor):
+        raise PermissionDenied("Open this confirmation on the screen that requested it.")
+    if draft.binding != binding() or draft.device_id != selected_id():
+        raise Conflict("Account or selected feeder changed. Start again.")
+    if not can_control(mode) or (draft.kind == "plan" and mode != ADMIN):
+        raise PermissionDenied("You no longer have permission for this action.")
+    return draft
+
+
+def _claim(draft_id):
+    now = timezone.now()
+    try:
+        with transaction.atomic():
+            draft = ActionDraft.objects.select_for_update().get(pk=draft_id)
+            if draft.state != "draft":
+                raise Conflict("This confirmation has already been used. Check its result; do not retry.")
+            if draft.expires_at <= now:
+                raise Conflict("This confirmation expired. Start again.")
+            gate, _ = DeviceGate.objects.select_for_update().get_or_create(device_id=draft.device_id)
+            if gate.last_attempt and now - gate.last_attempt < timedelta(seconds=COOLDOWN):
+                raise Conflict("Wait two minutes between feeder changes. Check the last result before trying again.")
+            if ActionDraft.objects.filter(pk=draft.pk, state="draft").update(
+                state="checking", attempted_at=now,
+            ) != 1:
+                raise Conflict("This confirmation has already been used.")
+            gate.last_attempt = now
+            gate.save(update_fields=["last_attempt"])
+        return draft
+    except OperationalError:
+        raise Conflict("Another feeder action is in progress. This request was not sent.") from None
+
+
+async def _execute(client, draft, authorize_send):
+    devices = await cloud.read(client)
+    entry = next((item for item in devices if item["public"]["id"] == draft.device_id), None)
+    if entry is None or entry["public"]["model_code"] != draft.model:
+        raise Conflict("The feeder is unavailable or its model changed.")
+    device = entry["public"]
+    if draft.kind == "feed":
+        if not device["can_feed"]:
+            raise Unavailable("The feeder is not ready. No command was sent.")
+        await asyncio.to_thread(authorize_send)
+        await cloud.feed(client, draft.device_id, draft.payload["portions"] * 10)
+    else:
+        if device["online"] is not True or not device["plan_editable"]:
+            raise Unavailable("The cloud plan is not editable. No command was sent.")
+        days = entry["plan"]["feedDailyList"]
+        if domain.revision(days) != draft.payload["revision"]:
+            raise Conflict("The PETKIT schedule changed. Reload it; no changes were sent.")
+        try:
+            updated = domain.apply_change(days, draft.payload["change"])
+        except domain.InvalidPlan as exc:
+            raise AppError(str(exc)) from None
+        await asyncio.to_thread(authorize_send)
+        await cloud.save_plan(client, draft.device_id, updated)
+
+
+def confirm(draft_id, mode, actor=""):
+    draft = get_draft(draft_id, mode, actor)
+    _usable(mode, draft.kind)
+    draft = _claim(draft.pk)
+    current = cloud.credentials()
+
+    def authorize_send():
+        close_old_connections()
+        try:
+            if not (binding() == draft.binding and selected_id() == draft.device_id
+                    and can_control(mode) and (draft.kind != "plan" or mode == ADMIN)
+                    and timezone.now() < draft.expires_at):
+                raise PermissionDenied("Account, feeder or permissions changed. No command was sent.")
+            if ActionDraft.objects.filter(pk=draft.pk, state="checking").update(state="sending") != 1:
+                raise Conflict("This confirmation has already been used.")
+        finally:
+            close_old_connections()
+
+    try:
+        cloud.bridge.call(_execute, current, draft, authorize_send)
+    except AppError as exc:
+        ActionDraft.objects.filter(pk=draft.pk).update(state="rejected", message=str(exc))
+        _refresh_after_action()
+        raise
+    except cloud.CloudError:
+        record = ActionDraft.objects.get(pk=draft.pk)
+        uncertain = record.state == "sending"
+        message = ("Outcome unknown. Check the feeder and PETKIT history before feeding again."
+                   if uncertain else "PETKIT preflight failed. No command was sent.")
+        ActionDraft.objects.filter(pk=draft.pk).update(
+            state="uncertain" if uncertain else "rejected", message=message,
+        )
+        log.warning("PETKIT %s %s", draft.kind, "outcome unknown" if uncertain else "preflight failed")
+        _refresh_after_action()
+        return {"state": "uncertain" if uncertain else "rejected", "message": message}
+    message = ("PETKIT accepted the feed request. Dispensing is not yet confirmed. Check the feeder or history."
+               if draft.kind == "feed" else
+               "PETKIT accepted the schedule change. Reload after the next sync to verify it.")
+    ActionDraft.objects.filter(pk=draft.pk).update(state="accepted", message=message)
+    _refresh_after_action()
+    return {"state": "accepted", "message": message}
+
+
+def _refresh_after_action():
+    # Do not let a second draft use the pre-command cached status/plan.
+    saved = _saved()
+    state.set("snapshot", {**saved, "error": "Waiting for a fresh PETKIT update after the command."})
+    from .worker import poke
+    poke()
+
+
+def recent_actions():
+    return [
+        {"summary": draft.summary, "state": draft.state,
+         "message": draft.message or "Outcome not confirmed. Do not automatically retry.",
+         "time": draft.attempted_at.isoformat()}
+        for draft in ActionDraft.objects.filter(
+            device_id=selected_id(), binding=binding(), attempted_at__isnull=False,
+        ).order_by("-attempted_at")[:10]
+    ]

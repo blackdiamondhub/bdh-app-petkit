@@ -1,0 +1,250 @@
+"""Model-specific interpretation. Raw PETKIT amounts are not measured grams."""
+
+import copy
+import hashlib
+import json
+import re
+from datetime import datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from django.conf import settings
+
+SUPPORTED_MODELS = frozenset({"d4"})
+DAY_NAMES = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+ITEM_KEYS = frozenset({
+    "amount", "amount1", "amount2", "deviceId", "deviceType", "id", "name", "petAmount", "time",
+})
+
+
+class InvalidPlan(ValueError):
+    pass
+
+
+def portions(raw, model):
+    if model in SUPPORTED_MODELS and type(raw) in (int, float) and raw >= 0 and raw % 10 == 0:
+        return int(raw // 10)
+    return None
+
+
+def amount_label(raw, model):
+    count = portions(raw, model)
+    if count is not None:
+        return f"{count} portion{'s' if count != 1 else ''}"
+    return "Amount unavailable" if raw is None else f"{raw} PETKIT units"
+
+
+def feeder_zone(feeder):
+    if feeder.locale:
+        try:
+            return ZoneInfo(feeder.locale), feeder.locale, True
+        except ZoneInfoNotFoundError:
+            pass
+    offset = feeder.timezone
+    if type(offset) in (int, float) and -14 <= offset <= 14:
+        zone = timezone(timedelta(hours=offset))
+        return zone, str(zone), True
+    return ZoneInfo(settings.TIME_ZONE), f"{settings.TIME_ZONE} (hub fallback)", False
+
+
+def revision(days):
+    return hashlib.sha256(json.dumps(days, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def editable_plan(days):
+    if not isinstance(days, list) or len(days) != 7:
+        return False
+    seen = set()
+    for day in days:
+        if not isinstance(day, dict):
+            return False
+        number = day.get("repeats")
+        if type(number) is not int or number not in range(1, 8) or number in seen:
+            return False
+        seen.add(number)
+        if day.get("suspended") not in (0, 1) or not isinstance(day.get("items"), list):
+            return False
+        times = set()
+        for item in day["items"]:
+            if not isinstance(item, dict) or set(item) - ITEM_KEYS:
+                return False
+            seconds = item.get("time")
+            if (type(seconds) is not int or not 0 <= seconds < 86400
+                    or seconds in times or item.get("id") not in (None, 0, "0", seconds, str(seconds))
+                    or portions(item.get("amount"), "d4") not in range(1, 6)
+                    or item.get("amount1", 0) not in (0, None)
+                    or item.get("amount2", 0) not in (0, None)):
+                return False
+            times.add(seconds)
+    return True
+
+
+def schedule_rows(days, model):
+    if not isinstance(days, list):
+        return []
+    rows = []
+    for day in days:
+        number = day.get("repeats")
+        if type(number) is not int or number not in range(1, 8):
+            continue
+        for item in day.get("items") or []:
+            seconds = item.get("time")
+            if type(seconds) is not int or not 0 <= seconds < 86400:
+                continue
+            rows.append({
+                "day": number, "day_name": DAY_NAMES[number - 1],
+                "seconds": seconds, "time": clock_time(seconds),
+                "name": str(item.get("name") or "Meal")[:80],
+                "portions": portions(item.get("amount"), model),
+                "amount": amount_label(item.get("amount"), model),
+                "paused": day.get("suspended") != 0,
+            })
+    return sorted(rows, key=lambda row: (row["day"], row["seconds"]))
+
+
+def clock_time(seconds):
+    return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}"
+
+
+def next_meal(rows, now):
+    # Calendar comparisons retain the feeder's wall-clock schedule across DST.
+    for offset in range(8):
+        date = now.date() + timedelta(days=offset)
+        weekday = (date.weekday() + 1) % 7 + 1
+        today_seconds = now.hour * 3600 + now.minute * 60 + now.second
+        for row in rows:
+            if (row["day"] == weekday and not row["paused"]
+                    and (offset or row["seconds"] > today_seconds)):
+                return {**row, "date": date.isoformat()}
+    return None
+
+
+def validate_change(change):
+    if not isinstance(change, dict) or change.get("operation") not in ("add", "edit", "remove", "pause"):
+        raise InvalidPlan("Choose a schedule operation.")
+    operation = change["operation"]
+    keys = {"operation", "day"}
+    if operation in ("edit", "remove"):
+        keys.add("original_seconds")
+    if operation in ("add", "edit"):
+        keys.update(("time", "portions", "name"))
+    if operation == "pause":
+        keys.add("paused")
+    if set(change) != keys:
+        raise InvalidPlan("Unexpected or missing schedule fields.")
+    if type(change["day"]) is not int or change["day"] not in range(1, 8):
+        raise InvalidPlan("Choose a weekday.")
+    if operation in ("edit", "remove"):
+        value = change["original_seconds"]
+        if type(value) is not int or not 0 <= value < 86400:
+            raise InvalidPlan("Choose an existing meal.")
+    if operation in ("add", "edit"):
+        if not isinstance(change["time"], str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", change["time"]):
+            raise InvalidPlan("Use a 24-hour time, HH:MM.")
+        if type(change["portions"]) is not int or change["portions"] not in range(1, 6):
+            raise InvalidPlan("Choose 1 to 5 portions.")
+        if not isinstance(change["name"], str) or not 1 <= len(change["name"].strip()) <= 32:
+            raise InvalidPlan("Give the meal a name of 1 to 32 characters.")
+    if operation == "pause" and type(change["paused"]) is not bool:
+        raise InvalidPlan("Paused must be a boolean.")
+    return change
+
+
+def apply_change(days, change):
+    validate_change(change)
+    if not editable_plan(days):
+        raise InvalidPlan("This cloud plan cannot be edited safely here. Use the PETKIT app.")
+    updated = copy.deepcopy(days)
+    day = next(day for day in updated if day["repeats"] == change["day"])
+    operation = change["operation"]
+    if operation == "pause":
+        day["suspended"] = int(change["paused"])
+        return updated
+    original = None
+    if operation in ("edit", "remove"):
+        original = next((item for item in day["items"] if item["time"] == change["original_seconds"]), None)
+        if original is None:
+            raise InvalidPlan("That meal no longer exists. Reload the schedule.")
+        day["items"].remove(original)
+    if operation != "remove":
+        parsed = time.fromisoformat(change["time"])
+        seconds = parsed.hour * 3600 + parsed.minute * 60
+        if any(item["time"] == seconds for item in day["items"]):
+            raise InvalidPlan("A meal already exists at that time.")
+        if len(day["items"]) >= 10:
+            raise InvalidPlan("At most 10 meals per day are supported here.")
+        item = copy.deepcopy(original) if original else {"petAmount": []}
+        item.update(time=seconds, id=seconds, amount=change["portions"] * 10,
+                    name=change["name"].strip())
+        day["items"].append(item)
+        day["items"].sort(key=lambda item: item["time"])
+    if "count" in day:
+        day["count"] = len(day["items"])
+    if "totalAmount" in day:
+        day["totalAmount"] = sum(item["amount"] for item in day["items"])
+    return updated
+
+
+def history_rows(feeder):
+    records = feeder.device_records
+    model = feeder.device_nfo.device_type
+    if records is None:
+        return []
+    rows = []
+    for block in records.feed or []:
+        for item in block.items or []:
+            state = item.state
+            outcome = "Unconfirmed"
+            if item.status == 1:
+                outcome = "Cancelled"
+            elif state is not None:
+                if state.err_code == 0 and state.result == 0:
+                    outcome = "Dispensed (cloud report)"
+                elif state.err_code == 10 and state.result == 8:
+                    outcome = "Skipped"
+                elif state.err_code is not None or state.result is not None:
+                    outcome = "Failed"
+            seconds = item.time
+            rows.append({
+                "date": str(block.day or ""),
+                "time": clock_time(seconds) if type(seconds) is int and 0 <= seconds < 86400 else "Unknown time",
+                "name": str(item.name or "Feeding")[:80],
+                "amount": amount_label(item.amount, model),
+                "outcome": outcome,
+                "source": {1: "Schedule", 3: "Remote", 4: "Feeder button"}.get(item.src, "PETKIT"),
+            })
+    return sorted(rows, key=lambda row: (row["date"], row["time"]), reverse=True)[:100]
+
+
+def describe(feeder, raw_plan):
+    model = feeder.device_nfo.device_type
+    zone, zone_label, zone_known = feeder_zone(feeder)
+    days = raw_plan.get("feedDailyList") if isinstance(raw_plan, dict) else None
+    rows = schedule_rows(days, model)
+    state = feeder.state
+    online = {0: False, 1: True, 2: True}.get(state.pim) if state else None
+    feeding = {0: False, 1: True}.get(state.feeding) if state else None
+    food_low = None
+    if model == "d4" and state and state.food is not None:
+        food_low = {0: True, 1: False, 2: False}.get(state.food)
+    supported = model in SUPPORTED_MODELS
+    safe = bool(state and state.block in (None, 0) and state.error_code in (None, "", "0")
+                and not state.error_msg)
+    can_feed = supported and online is True and feeding is False and safe and food_low is False
+    return {
+        "id": str(feeder.id), "name": feeder.name or "PETKIT feeder",
+        "model": feeder.device_nfo.modele_name or model.upper(), "model_code": model,
+        "online": online, "feeding": feeding, "food_low": food_low,
+        "desiccant_days": state.desiccant_left_days if state else None,
+        "supported": supported, "can_feed": can_feed,
+        "control_note": (
+            "Controls are verified for Fresh Element Solo (D4) only." if not supported else
+            "Feeder must be online, idle, free of faults and reporting food available."
+        ),
+        "timezone": zone_label, "timezone_known": zone_known,
+        "schedule": rows, "plan_revision": revision(days),
+        "plan_editable": supported and zone_known and editable_plan(days),
+        "plan_days": [{"day": day["repeats"], "paused": bool(day["suspended"])}
+                      for day in days] if editable_plan(days) else [],
+        "next_meal": next_meal(rows, datetime.now(zone)),
+        "history": history_rows(feeder),
+    }
