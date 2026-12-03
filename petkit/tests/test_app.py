@@ -261,6 +261,21 @@ class AppTests(TransactionTestCase):
         assert_plugin_importable("petkit.plugin")
         self.assertIn("Kitchen feeder", homepage.status().text)
 
+    def test_first_read_after_wake_waits_for_a_fresh_sync(self):
+        cache(updated_at=timezone.now().timestamp() - 3600)
+        sync = lambda: threading.Thread(target=worker.tick)        .start()
+        with patch.object(worker, "_started", True), patch.object(service, "poll", side_effect=cache), \
+                patch.object(worker._wake, "set", side_effect=sync):
+            self.assertIn("next meal", homepage.status().text)
+
+    def test_recent_failed_sync_or_fresh_status_does_not_wait(self):
+        old = timezone.now().timestamp() - 3600
+        for extra in ({}, {"updated_at": old, "attempted_at": timezone.now().timestamp(), "error": "Down"}):
+            cache(**extra)
+            with patch.object(worker, "_started", True), patch.object(worker._wake, "set") as wake:
+                worker.refresh(5)
+            wake.assert_not_called()
+
     def test_ui_state_and_voice_do_not_expose_secrets(self):
         response = self.client.get(reverse("petkit_state"))
         self.assertEqual(response.status_code, 200)

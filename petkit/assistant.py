@@ -1,7 +1,7 @@
 from bdh_sdk import ADMIN_ONLY, ALL_MODES
 from bdh_sdk.tools import Tool, ToolError, ToolResult, validate_args
 
-from . import service
+from . import service, worker
 
 
 def tools(mode=None):
@@ -38,6 +38,7 @@ def run_tool(tool_id, args, mode=None):
                        "If no screen can show it, no feeding will happen.",
                 show=f"/confirm/{draft.pk}/",
             )
+        worker.refresh(10)
         current = service.snapshot()
         device = current["device"]
         if current["error"] or current["stale"] or device is None:

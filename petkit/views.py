@@ -12,7 +12,7 @@ from django.urls import reverse
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST
 
-from . import service
+from . import service, worker
 
 
 def _mode(request):
@@ -56,6 +56,7 @@ def index(request):
 def state(request):
     try:
         mode = _mode(request)
+        worker.refresh(5)
         return JsonResponse({
             **service.snapshot(), "can_control": service.can_control(mode),
             "is_admin": mode == ADMIN, "actions": service.recent_actions(),
