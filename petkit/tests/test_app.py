@@ -894,6 +894,58 @@ class FeedHoldTests(TransactionTestCase):
         # It may have dispensed, so it is the amount offered next.
         self.assertEqual(self.state()["last_portions"], 4)
 
+    def test_a_definite_preflight_refusal_gives_the_cooldown_back(self):
+        failing_read = AsyncMock(side_effect=cloud.CloudError("read failed"))
+        for name, read in (("offline", AsyncMock(return_value=[entry(pim=0)])), ("read failed", failing_read)):
+            with self.subTest(name):
+                cache()
+                with patch.object(cloud, "read", new=read):
+                    refused = self.post(2)
+                self.assertEqual(refused.json()["sent"], False)
+                self.assertEqual(self.state()["cooldown_seconds"], 0)
+                # An immediate retry is allowed.
+                before = self.sent.await_count
+                self.assertEqual(self.post(2).status_code, 200)
+                self.assertEqual(self.sent.await_count, before + 1)
+                DeviceGate.objects.update(last_attempt=timezone.now() - timedelta(minutes=3))
+        # After a refusal, racing retries still send at most once.
+        with patch.object(cloud, "read", new=AsyncMock(return_value=[entry(pim=0)])):
+            self.assertEqual(self.post(2).json()["sent"], False)
+        sent_before = self.sent.await_count
+        barrier = threading.Barrier(2)
+
+        def hold():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=5)
+                return service.feed_now(2, GUEST, "", intent=str(uuid.uuid4()), scope=service.feed_scope())
+            except Exception as exc:  # noqa: BLE001 - a refusal or a locked database both mean "not sent"
+                return exc
+            finally:
+                close_old_connections()
+
+        cache()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: hold(), range(2)))
+        self.assertLessEqual(sum(1 for result in results if isinstance(result, dict)), 1, results)
+        self.assertLessEqual(self.sent.await_count - sent_before, 1)
+        # A sent or possibly-sent feed keeps its cooldown.
+        DeviceGate.objects.update(last_attempt=timezone.now() - timedelta(minutes=3))
+        cache()
+        self.assertEqual(self.post(1).status_code, 200)
+        self.assertGreater(self.state()["cooldown_seconds"], 100)
+        DeviceGate.objects.update(last_attempt=timezone.now() - timedelta(minutes=3))
+        self.sent.side_effect = cloud.CloudError("timeout after sending")
+        self.assertEqual(self.post(1).json()["sent"], None)
+        self.assertGreater(self.state()["cooldown_seconds"], 100)
+
+    def test_a_late_release_never_undoes_a_newer_claim(self):
+        draft = service._claim(service.prepare_feed(1, GUEST).pk)
+        newer = timezone.now() + timedelta(seconds=5)
+        DeviceGate.objects.update(last_attempt=newer)
+        service._release(draft)
+        self.assertEqual(DeviceGate.objects.get().last_attempt, newer)
+
     def test_every_reply_says_whether_anything_was_sent(self):
         ok = self.post(1).json()
         self.assertEqual((ok["app"], ok["sent"], ok["state"]), ("petkit", True, "accepted"))

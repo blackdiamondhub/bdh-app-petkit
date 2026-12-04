@@ -320,6 +320,8 @@ def get_draft(draft_id, mode, actor="", claim_screen=False):
 
     A voice draft starts unbound (the assistant doesn't know the screen); the first screen
     that opens its page (``claim_screen``) owns it, and no other session can open or send it.
+    Known limit, accepted for the beta: the SDK gives apps no screen id, so if another
+    same-role session opens the link first, that session owns the draft instead.
     """
     try:
         draft = ActionDraft.objects.get(pk=draft_id)
@@ -349,7 +351,8 @@ def _claim(draft_id):
                                reason="Already used")
             if draft.expires_at <= now:
                 raise Conflict("This confirmation expired. Start again.", reason="Expired")
-            DeviceGate.objects.get_or_create(device_id=draft.device_id)
+            gate, _ = DeviceGate.objects.get_or_create(device_id=draft.device_id)
+            previous = gate.last_attempt
             # Compare-and-set in one statement: two screens (Today and voice) can't both pass.
             if not DeviceGate.objects.filter(
                 Q(last_attempt__isnull=True) | Q(last_attempt__lte=now - timedelta(seconds=COOLDOWN)),
@@ -361,10 +364,21 @@ def _claim(draft_id):
                 state="checking", attempted_at=now,
             ) != 1:
                 raise Conflict("This confirmation has already been used.", reason="Already used")
+        draft.claimed_at, draft.previous_attempt = now, previous
         return draft
     except OperationalError:
         raise Conflict("Another feeder action is in progress. This request was not sent.",
                        reason="Busy") from None
+
+
+def _release(draft):
+    """Give the cooldown back after a refusal that is guaranteed to have sent nothing.
+
+    Only while the gate still holds this claim's timestamp: a later claim is never undone.
+    Accepted, uncertain and anything past the send stage keep the cooldown.
+    """
+    DeviceGate.objects.filter(device_id=draft.device_id, last_attempt=draft.claimed_at).update(
+        last_attempt=draft.previous_attempt)
 
 
 async def _execute(client, draft, authorize_send):
@@ -422,6 +436,7 @@ def confirm(draft_id, mode, actor=""):
         if ActionDraft.objects.filter(pk=draft.pk, state="checking").update(
             state="rejected", message=str(exc),
         ) == 1:
+            _release(draft)
             _refresh_after_action()
             raise
         message = "Outcome unknown. Check the feeder and PETKIT history before feeding again."
@@ -431,6 +446,8 @@ def confirm(draft_id, mode, actor=""):
     except cloud.CloudError:
         record = ActionDraft.objects.get(pk=draft.pk)
         uncertain = record.state == "sending"
+        if not uncertain:
+            _release(draft)
         message = ("Outcome unknown. Check the feeder and PETKIT history before feeding again."
                    if uncertain else "PETKIT preflight failed. No command was sent.")
         ActionDraft.objects.filter(pk=draft.pk).update(
