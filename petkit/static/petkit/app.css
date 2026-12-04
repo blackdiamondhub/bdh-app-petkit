@@ -1,4 +1,4 @@
-/* Petkit. Every class is pk- prefixed: the runtime loads Bootstrap, and a bare
+/* PETKIT. Every class is pk- prefixed: the runtime loads Bootstrap, and a bare
  * .badge/.row/.card/.button would pick up its rules (the Online badge vanished
  * that way). Kiosk text is 16 px or larger; touch targets 48 px or larger. */
 :root {
@@ -119,6 +119,7 @@ body.petkit-page { background: var(--cp-bg); color: var(--cp-text); font-size: 1
 .pk-meal-row, .pk-record-row { display: flex; align-items: center; padding: 18px 0; border-bottom: 1px solid var(--cp-border); }
 .pk-meal-row:last-child, .pk-record-row:last-child { border-bottom: 0; }
 .pk-record-row { align-items: flex-start; }
+.pk-when { white-space: nowrap; min-width: 11em; }
 .pk-meal-clock { min-width: 120px; font-size: 26px; font-weight: 600; }
 .pk-grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .pk-grow strong { display: block; }
@@ -157,6 +158,9 @@ body.petkit-page { background: var(--cp-bg); color: var(--cp-text); font-size: 1
   .pk-meal-time { font-size: 44px; }
   .pk-meal-row, .pk-record-row { flex-wrap: wrap; }
   .pk-meal-row > * + *, .pk-record-row > * + * { margin-left: 12px; }
+  /* History on a phone: the date gets its own line so the meal name never breaks mid-word. */
+  .pk-record-row > .pk-when { flex-basis: 100%; min-width: 0; margin-bottom: 4px; }
+  .pk-record-row > .pk-when + * { margin-left: 0; flex: 1 1 0; min-width: 55%; }
   .pk-meal-row .pk-actions { margin: 8px 0 0; }
   .pk-meal-row .pk-actions { width: 100%; justify-content: flex-end; }
   .pk-toolbar .pk-actions { width: 100%; }

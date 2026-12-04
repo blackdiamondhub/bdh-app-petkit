@@ -16,6 +16,7 @@ SUPPORTED_MODELS = frozenset({"d4"})
 CUP_PER_PORTION = {"d4": Decimal("0.1"), "d4h": Decimal("0.1")}
 FEED_CHOICES = range(1, 6)
 MODEL_NAMES = {"d4": "Fresh Element Solo"}
+DISPENSED = "Dispensed"
 DAY_NAMES = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
 ITEM_KEYS = frozenset({
     "amount", "amount1", "amount2", "deviceId", "deviceType", "id", "name", "petAmount", "time",
@@ -85,7 +86,11 @@ def live(device, now=None):
     zone = zone_from(device.get("zone"))
     now = (now or datetime.now(zone)).astimezone(zone)
     rows = device.get("schedule") or []
-    return {**device, "next_meal": next_meal(rows, now), "today": meals_today(rows, device.get("history") or [], now),
+    # Applied when read, so a snapshot cached before this rule also shows the fixed name.
+    model = device.get("model")
+    return {**device, "name": display_name(device.get("name"), model),
+            "amount_choices": amount_choices(device.get("model_code")),
+            "next_meal": next_meal(rows, now), "today": meals_today(rows, device.get("history") or [], now),
             "zone_label": zone_label(zone, now)}
 
 
@@ -160,6 +165,68 @@ def schedule_rows(days, model):
 
 def clock_time(seconds):
     return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}"
+
+
+def twelve_hour():
+    """Whether the hub shows 12-hour times: it follows the hub's units (imperial = 12-hour)."""
+    from bdh_sdk.units import IMPERIAL, system
+    try:
+        return system() == IMPERIAL
+    except Exception:  # noqa: BLE001 - an unreadable hub setting falls back to the SDK default
+        return False
+
+
+def clock_text(seconds, twelve):
+    """``"5:22 PM"`` on a 12-hour hub, ``"17:22"`` on a 24-hour one."""
+    hours, minutes = divmod(seconds // 60 % (24 * 60), 60)
+    if not twelve:
+        return f"{hours:02d}:{minutes:02d}"
+    return f"{hours % 12 or 12}:{minutes:02d} {'AM' if hours < 12 else 'PM'}"
+
+
+def when_text(date, hhmm, feeder_zone, hub_zone, now, twelve):
+    """A record's feeder wall-clock time in the hub's zone: ``"Today 8:20 AM"``,
+    ``"Yesterday 8:20 AM"`` or ``"Mon, Nov 30 8:20 AM"``."""
+    try:
+        day = datetime.strptime(date, "%Y%m%d").date()
+    except (TypeError, ValueError):
+        return "Unknown date"
+    try:
+        clock = time.fromisoformat(hhmm)
+    except (TypeError, ValueError):
+        clock = None
+    if clock is not None:
+        moment = datetime.combine(day, clock, tzinfo=feeder_zone).astimezone(hub_zone)
+        day = moment.date()
+    today = now.astimezone(hub_zone).date()
+    label = ("Today" if day == today else "Yesterday" if day == today - timedelta(days=1)
+             else f"{DAY_NAMES[(day.weekday() + 1) % 7][:3]}, {day:%b} {day.day}")
+    if clock is None:
+        return label
+    return f"{label} {clock_text(moment.hour * 3600 + moment.minute * 60, twelve)}"
+
+
+def display_name(name, model):
+    """The feeder's own name in normal case. PETKIT's default name is the model in capitals."""
+    text = " ".join(str(name or "").split())[:80]
+    model = str(model or "")
+    if not text:
+        return model or "PETKIT feeder"
+    if text.lower() == model.lower():
+        return model
+    if text.isupper():
+        return " ".join(word[:1].upper() + word[1:].lower() for word in text.split(" "))
+    return text
+
+
+def amount_choices(model):
+    """The schedule editor's amounts, worded like the feed chips: ``"2 portions · 0.2 cup"``."""
+    choices = []
+    for count in FEED_CHOICES:
+        label = f"{count} portion{'s' if count != 1 else ''}"
+        cups = cups_label(count, model)
+        choices.append({"portions": count, "label": f"{label} · {cups}" if cups else label})
+    return choices
 
 
 def next_meal(rows, now):
@@ -255,7 +322,7 @@ def history_rows(feeder):
                 outcome = "Cancelled"
             elif state is not None:
                 if state.err_code == 0 and state.result == 0:
-                    outcome = "Dispensed (cloud report)"
+                    outcome = DISPENSED
                 elif state.err_code == 10 and state.result == 8:
                     outcome = "Skipped"
                 elif state.err_code is not None or state.result is not None:
@@ -281,7 +348,7 @@ def meals_today(rows, history, now):
         return None
     today = now.strftime("%Y%m%d")
     done = sum(1 for row in history if row["date"] == today and row["source"] == "Schedule"
-               and row["outcome"] == "Dispensed (cloud report)")
+               and row["outcome"] in (DISPENSED, "Dispensed (cloud report)"))
     return {"done": min(done, planned), "planned": planned}
 
 

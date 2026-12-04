@@ -66,6 +66,10 @@ class BrowserTests(StaticLiveServerTestCase):
         self.night = patch("petkit.views.is_night", return_value=False)
         self.night.start()
         self.addCleanup(self.night.stop)
+        # An imperial (12-hour) hub, like Mercer Island; tests that need 24-hour patch it.
+        units = patch("bdh_sdk.units.system", return_value="imperial")
+        units.start()
+        self.addCleanup(units.stop)
         from playwright.sync_api import sync_playwright
         self.playwright = sync_playwright().start()
         self.addCleanup(self.playwright.stop)
@@ -266,6 +270,65 @@ class BrowserTests(StaticLiveServerTestCase):
             self.page.get_by_role("button", name="Refresh", exact=True).click()
             self.page.wait_for_function("document.getElementById('add-meal').disabled")
             self.assertEqual(self.errors, [])
+
+    def test_schedule_amounts_show_cups_and_fit_every_phone_width(self):
+        with patch("petkit.views.is_admin", return_value=True):
+            for width in (1920, 390, 360, 320):
+                with self.subTest(width=width):
+                    self.page.set_viewport_size({"width": width, "height": 844 if width < 1000 else 1080})
+                    self.open()
+                    self.page.get_by_role("tab", name="Schedule", exact=True).click()
+                    rows = self.page.locator("#meal-list .pk-meal-row .pk-muted").all_inner_texts()
+                    self.assertTrue(rows)
+                    for text in rows:
+                        self.assertRegex(text, r"^\d portions? · 0\.\d cup")
+                    self.page.get_by_role("button", name="Add meal", exact=True).click()
+                    select = self.page.locator("#meal-portions")
+                    options = select.locator("option").all_inner_texts()
+                    self.assertEqual(options, ["1 portion · 0.1 cup", "2 portions · 0.2 cup", "3 portions · 0.3 cup",
+                                               "4 portions · 0.4 cup", "5 portions · 0.5 cup"])
+                    # The longest option fits the closed select, arrow included: never truncated.
+                    room = select.evaluate(
+                        "(el) => { const s = getComputedStyle(el); const c = document.createElement('canvas')"
+                        ".getContext('2d'); c.font = `${s.fontSize} ${s.fontFamily}`; const text = Math.max("
+                        "...Array.from(el.options, (o) => c.measureText(o.text).width)); return el.clientWidth"
+                        " - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight) - 24 - text; }")
+                    self.assertGreaterEqual(room, 0)
+                    self.page.locator("#meal-dialog [data-close]").click()
+            self.assertEqual(self.errors, [])
+
+    def test_history_dates_are_relative_and_follow_the_hub_time_format(self):
+        pacific = ZoneInfo("America/Los_Angeles")
+        today = datetime.now(pacific).strftime("%Y%m%d")
+        device = entry()
+        for row in device["public"]["history"]:
+            row["date"] = today
+        cache([device])
+        with patch("petkit.views.hub_zone", return_value="America/Los_Angeles"):
+            for units, first in (("imperial", "Today 8:20 AM"), ("metric", "Today 08:20")):
+                with self.subTest(units=units), patch("bdh_sdk.units.system", return_value=units):
+                    self.open()
+                    self.page.get_by_role("tab", name="History", exact=True).click()
+                    rows = self.page.locator("#record-list .pk-record-row")
+                    self.assertEqual(rows.first.locator("> span").first.inner_text(), first)
+                    self.assertEqual(rows.first.locator("> span").last.inner_text(), "Dispensed")
+                    self.assertNotIn("cloud report", self.page.locator("#record-list").inner_text())
+            for width in (1920, 390, 360, 320):
+                with self.subTest(width=width):
+                    self.page.set_viewport_size({"width": width, "height": 900})
+                    self.open()
+                    self.page.get_by_role("tab", name="History", exact=True).click()
+                    # A meal name or outcome that wraps mid-word means the date column squeezed it.
+                    split = self.page.locator("#record-list").evaluate("""(list) => [...list.querySelectorAll(
+                        '.pk-record-row strong, .pk-record-row > span')].filter((el) => {
+                          const words = el.textContent.split(' ').length;
+                          const range = document.createRange();
+                          range.selectNodeContents(el);
+                          const tops = new Set([...range.getClientRects()].map((r) => Math.round(r.top)));
+                          return tops.size > words;
+                        }).map((el) => el.textContent)""")
+                    self.assertEqual(split, [])
+        self.assertEqual(self.errors, [])
 
     def test_voice_confirmation_is_a_hold_that_sends_once(self):
         draft = db(service.prepare_feed, 2, GUEST)

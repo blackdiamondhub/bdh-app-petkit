@@ -147,13 +147,94 @@ class DomainTests(SimpleTestCase):
         self.assertEqual(device["model"], "Fresh Element Solo")
         self.assertEqual(device["name"], "Kitchen feeder")
 
+    def test_clock_text_follows_the_hub_time_format(self):
+        cases = {0: ("12:00 AM", "00:00"), 28800: ("8:00 AM", "08:00"), 43200: ("12:00 PM", "12:00"),
+                 62520: ("5:22 PM", "17:22"), 86340: ("11:59 PM", "23:59")}
+        for seconds, (twelve, twenty_four) in cases.items():
+            with self.subTest(seconds=seconds):
+                self.assertEqual(domain.clock_text(seconds, True), twelve)
+                self.assertEqual(domain.clock_text(seconds, False), twenty_four)
+        from bdh_sdk.units import IMPERIAL, METRIC
+        for system, twelve in ((IMPERIAL, True), (METRIC, False)):
+            with patch("bdh_sdk.units.system", return_value=system):
+                self.assertIs(domain.twelve_hour(), twelve)
+        with patch("bdh_sdk.units.system", side_effect=RuntimeError("hub unreachable")):
+            self.assertIs(domain.twelve_hour(), False)
+
+    def test_tile_subtitle_is_name_dot_next_meal_in_the_hub_time_format(self):
+        device = domain.live(entry()["public"], datetime(2026, 12, 4, 6, tzinfo=ZoneInfo("America/Los_Angeles")))
+        current = {"device": device, "error": "", "stale": False}
+        self.assertEqual(homepage.subtitle(current, twelve=True), "Kitchen feeder · Next\u00a0meal\u00a08:00\u00a0AM")
+        self.assertEqual(homepage.subtitle(current, twelve=False), "Kitchen feeder · Next\u00a0meal\u00a008:00")
+        for state, text in (({"online": False}, "Kitchen feeder · Offline"),
+                            ({"food_low": True}, "Kitchen feeder · Food low"),
+                            ({"next_meal": None}, "Kitchen feeder · No meals scheduled")):
+            with self.subTest(state=state):
+                shown = homepage.subtitle({**current, "device": {**device, **state}})
+                self.assertEqual(shown.replace("\u00a0", " "), text)
+                self.assertNotIn(" ", shown.split(" · ")[1])  # the state never wraps mid-phrase
+        for broken in ({"error": "PETKIT sign-in failed. Check the account in admin settings."},
+                       {"stale": True}, {"device": None}):
+            with self.subTest(broken=broken):
+                self.assertEqual(homepage.subtitle({**current, **broken}), homepage.UNAVAILABLE)
+        self.assertEqual(homepage.subtitle(current, configured=False), "Not set up")
+
+    def test_no_device_name_is_shown_in_capitals(self):
+        model = "Fresh Element Solo"
+        cases = {"FRESH ELEMENT SOLO": model, "fresh element solo": model, "": model, None: model,
+                 "KITCHEN FEEDER": "Kitchen Feeder", "MILO'S BOWL": "Milo's Bowl",
+                 "Kitchen feeder": "Kitchen feeder", "  Kitchen   feeder ": "Kitchen feeder"}
+        for raw, shown in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(domain.display_name(raw, model), shown)
+        # PETKIT's default name is the model in capitals; cached snapshots get the rule when read.
+        device = domain.live({**entry()["public"], "name": "FRESH ELEMENT SOLO"})
+        self.assertEqual(device["name"], model)
+        self.assertTrue(homepage.subtitle({"device": device, "error": "", "stale": False},
+                                          twelve=True).startswith("Fresh Element Solo · "))
+
+    def test_every_schedule_amount_shows_portions_and_cups(self):
+        device = domain.live(entry()["public"])
+        self.assertEqual([choice["label"] for choice in device["amount_choices"]],
+                         ["1 portion · 0.1 cup", "2 portions · 0.2 cup", "3 portions · 0.3 cup",
+                          "4 portions · 0.4 cup", "5 portions · 0.5 cup"])
+        # The same formatter as the feed chips (one decimal).
+        for choice in device["amount_choices"]:
+            self.assertTrue(choice["label"].endswith(domain.cups_label(choice["portions"], "d4")))
+        for row in device["schedule"]:
+            with self.subTest(row=row["day"]):
+                self.assertEqual((row["amount"], row["cups"]), ("2 portions", "0.2 cup"))
+        # A model without a published cup size shows portions only, never a guess.
+        self.assertEqual(domain.amount_choices("d3")[1]["label"], "2 portions")
+
+    def test_history_dates_are_relative_in_the_hub_zone(self):
+        pacific, tokyo, utc = ZoneInfo("America/Los_Angeles"), ZoneInfo("Asia/Tokyo"), ZoneInfo("UTC")
+        now = datetime(2026, 12, 1, 0, 30, tzinfo=pacific)  # Tuesday 00:30, just past midnight
+        when = lambda date, hhmm, twelve=True, zone=pacific, hub=pacific: domain.when_text(
+            date, hhmm, zone, hub, now, twelve)
+        self.assertEqual(when("20261201", "00:10"), "Today 12:10 AM")
+        self.assertEqual(when("20261130", "23:50"), "Yesterday 11:50 PM")
+        self.assertEqual(when("20261130", "08:20"), "Yesterday 8:20 AM")
+        self.assertEqual(when("20261129", "08:20"), "Sun, Nov 29 8:20 AM")
+        self.assertEqual(when("20261124", "17:22", twelve=False), "Tue, Nov 24 17:22")
+        # A Tokyo feeder's Tuesday 16:10 is Monday 23:10 on a Pacific hub: the hub's day decides.
+        self.assertEqual(when("20261201", "16:10", zone=tokyo), "Yesterday 11:10 PM")
+        # The same record on a UTC hub, where it's already 08:30 Tuesday.
+        self.assertEqual(when("20261201", "16:10", zone=tokyo, hub=utc), "Today 7:10 AM")
+        self.assertEqual(when("20261201", "Unknown time"), "Today")
+        self.assertEqual(when("garbage", "08:00"), "Unknown date")
+        with patch.object(views, "hub_zone", return_value="America/Los_Angeles"):
+            rows = views.dated({**entry()["public"], "zone": {"name": "America/Los_Angeles"}}, True,
+                               now=datetime(2026, 11, 30, 23, 59, tzinfo=pacific))["history"]
+        self.assertEqual([row["when"] for row in rows], ["Today 8:20 AM", "Today 8:00 AM"])
+
     def test_meals_today_counts_dispensed_scheduled_meals_on_the_feeder_day(self):
         rows = [{"day": 2, "paused": False}, {"day": 2, "paused": False}, {"day": 3, "paused": False}]
         history = [
-            {"date": "20261130", "source": "Schedule", "outcome": "Dispensed (cloud report)"},
-            {"date": "20261130", "source": "Remote", "outcome": "Dispensed (cloud report)"},
+            {"date": "20261130", "source": "Schedule", "outcome": domain.DISPENSED},
+            {"date": "20261130", "source": "Remote", "outcome": domain.DISPENSED},
             {"date": "20261130", "source": "Schedule", "outcome": "Unconfirmed"},
-            {"date": "20261129", "source": "Schedule", "outcome": "Dispensed (cloud report)"},
+            {"date": "20261129", "source": "Schedule", "outcome": domain.DISPENSED},
         ]
         monday = datetime(2026, 11, 30, 12, tzinfo=ZoneInfo("America/Los_Angeles"))
         self.assertEqual(domain.meals_today(rows, history, monday), {"done": 1, "planned": 2})
@@ -166,7 +247,7 @@ class DomainTests(SimpleTestCase):
 
     def test_accepted_or_executed_without_success_state_is_not_dispensed(self):
         records = domain.history_rows(feeder())
-        self.assertEqual(records[0]["outcome"], "Dispensed (cloud report)")
+        self.assertEqual(records[0]["outcome"], "Dispensed")
         self.assertEqual(records[1]["outcome"], "Unconfirmed")
 
     def test_next_meal_uses_sunday_week_number_and_feeder_timezone(self):
@@ -359,12 +440,42 @@ class AppTests(TransactionTestCase):
         assert_plugin_importable("petkit.plugin")
         self.assertIn("Kitchen feeder", homepage.status().text)
 
+    def test_unconfigured_tile_says_not_set_up_without_instructions(self):
+        for missing in (("petkit", "device_id"), ("petkit", "email")):
+            with self.subTest(missing=missing):
+                configure(self.broker)
+                (self.broker.settings if missing[1] == "device_id" else self.broker.secrets)[missing] = ""
+                text = homepage.status().text
+                self.assertEqual(text, "Not set up")
+                for instruction in ("admin", "settings", "Connect", "Choose", "Check"):
+                    self.assertNotIn(instruction, text)
+
+    def test_tile_and_page_follow_the_hub_units_for_12_or_24_hour_time(self):
+        for units, twelve in (("imperial", True), ("metric", False)):
+            with self.subTest(units=units), patch("bdh_sdk.units.system", return_value=units):
+                text = homepage.status().text
+                self.assertRegex(text, r"^Kitchen feeder · Next\u00a0meal\u00a0(8:00\u00a0AM|08:00)$")
+                self.assertEqual(text.endswith("AM"), twelve)
+                body = self.client.get(reverse("petkit_state")).json()
+                self.assertIs(body["clock_24h"], not twelve)
+                self.assertTrue(all(row["when"].endswith(("AM", "PM")) == twelve
+                                    for row in body["device"]["history"]))
+
+    def test_state_lists_every_schedule_amount_with_cups(self):
+        device = self.client.get(reverse("petkit_state")).json()["device"]
+        self.assertTrue(device["amount_choices"])
+        for choice in device["amount_choices"]:
+            self.assertRegex(choice["label"], r"^\d portions? · 0\.\d cup$")
+        for row in device["schedule"]:
+            self.assertTrue(row["cups"])
+        self.assertNotIn("cloud report", json.dumps(device))
+
     def test_first_read_after_wake_waits_for_a_fresh_sync(self):
         cache(updated_at=timezone.now().timestamp() - 3600)
         sync = lambda: threading.Thread(target=worker.tick)        .start()
         with patch.object(worker, "_started", True), patch.object(service, "poll", side_effect=cache), \
                 patch.object(worker._wake, "set", side_effect=sync):
-            self.assertIn("next meal", homepage.status().text)
+            self.assertIn("Next\u00a0meal", homepage.status().text)
 
     def test_recent_failed_sync_or_fresh_status_does_not_wait(self):
         old = timezone.now().timestamp() - 3600

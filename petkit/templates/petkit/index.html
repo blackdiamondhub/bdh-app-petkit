@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% load static %}
-{% block title %}Petkit{% endblock %}
+{% block title %}PETKIT{% endblock %}
 {% block body_class %}petkit-page{% if night %} theme-night{% endif %}{% endblock %}
 {% block extra_head %}
 <link rel="stylesheet" href="{% static 'petkit/app.css' %}">
@@ -8,7 +8,7 @@
 {% block content %}
 <main class="pk" id="petkit-app" data-state-url="{% url 'petkit_state' %}"
       data-feed-url="{% url 'petkit_feed' %}" data-plan-url="{% url 'petkit_prepare_plan' %}">
-  <h1 class="visually-hidden">Petkit</h1>
+  <h1 class="visually-hidden">PETKIT</h1>
   <div class="pk-top"><span class="pk-muted" id="sync-label" role="status">Loading</span>
     <button class="pk-text-button" id="refresh" type="button">Refresh</button></div>
   <div class="pk-notice" id="notice" role="alert" hidden></div>
@@ -63,7 +63,7 @@
     <form id="meal-form"><h2 id="meal-title">Add a meal</h2><p class="pk-muted" id="meal-day-label"></p>
       <label class="pk-field">Name<input id="meal-name" maxlength="32" required value="Meal"></label>
       <label class="pk-field">Time<input id="meal-clock" type="time" required value="08:00"></label>
-      <label class="pk-field">Portions<select id="meal-portions" aria-label="Meal portions"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select></label>
+      <label class="pk-field">Amount<select id="meal-portions" aria-label="Meal amount">{% for count in "12345" %}<option value="{{ count }}">{{ count }}</option>{% endfor %}</select></label>
       <div class="pk-actions"><button class="pk-button pk-secondary" type="button" data-close>Cancel</button><button class="pk-button" type="submit">Review change</button></div>
     </form>
   </dialog>
