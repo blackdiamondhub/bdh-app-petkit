@@ -5,11 +5,17 @@ import hashlib
 import json
 import re
 from datetime import datetime, time, timedelta, timezone
+from decimal import Decimal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.conf import settings
 
 SUPPORTED_MODELS = frozenset({"d4"})
+# PETKIT's published portion size per model (Fresh Element Solo: 1 portion = 1/10 cup).
+# Models without a published figure show portions only.
+CUP_PER_PORTION = {"d4": Decimal("0.1"), "d4h": Decimal("0.1")}
+FEED_CHOICES = range(1, 6)
+MODEL_NAMES = {"d4": "Fresh Element Solo"}
 DAY_NAMES = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
 ITEM_KEYS = frozenset({
     "amount", "amount1", "amount2", "deviceId", "deviceType", "id", "name", "petAmount", "time",
@@ -31,6 +37,56 @@ def amount_label(raw, model):
     if count is not None:
         return f"{count} portion{'s' if count != 1 else ''}"
     return "Amount unavailable" if raw is None else f"{raw} PETKIT units"
+
+
+def cups_label(count, model):
+    """``"0.2 cup"`` for 2 portions on a D4: one decimal, never a fraction. None if unknown."""
+    per = CUP_PER_PORTION.get(model)
+    if per is None or type(count) is not int or count < 0:
+        return None
+    value = (per * count).quantize(Decimal("0.1"))
+    return f"{value} {'cup' if value <= 1 else 'cups'}"
+
+
+def zone_info(zone):
+    """What the cached snapshot keeps of a zone, so "today" is worked out when it's read."""
+    if isinstance(zone, ZoneInfo):
+        return {"name": zone.key}
+    offset = zone.utcoffset(None)
+    return {"offset_minutes": int(offset.total_seconds() // 60)} if offset is not None else None
+
+
+def zone_from(info):
+    if isinstance(info, dict):
+        if isinstance(info.get("name"), str):
+            try:
+                return ZoneInfo(info["name"])
+            except (ZoneInfoNotFoundError, ValueError):
+                pass
+        minutes = info.get("offset_minutes")
+        if type(minutes) is int and -14 * 60 <= minutes <= 14 * 60:
+            return timezone(timedelta(minutes=minutes))
+    return ZoneInfo(settings.TIME_ZONE)
+
+
+def zone_label(zone, now=None):
+    """``"PST (UTC-8)"``; the offset alone (``"UTC+5:30"``) when the zone has no letter abbreviation."""
+    moment = (now or datetime.now(zone)).astimezone(zone)
+    minutes = int(moment.utcoffset().total_seconds() // 60)
+    sign = "+" if minutes >= 0 else "-"
+    hours, rest = divmod(abs(minutes), 60)
+    offset = "UTC" if not minutes else f"UTC{sign}{hours}" + (f":{rest:02d}" if rest else "")
+    abbr = moment.tzname() or ""
+    return f"{abbr} ({offset})" if re.fullmatch(r"[A-Z]{2,5}", abbr) and abbr != "UTC" else offset
+
+
+def live(device, now=None):
+    """The parts of a feeder's status that depend on the time it's read, in the feeder's zone."""
+    zone = zone_from(device.get("zone"))
+    now = (now or datetime.now(zone)).astimezone(zone)
+    rows = device.get("schedule") or []
+    return {**device, "next_meal": next_meal(rows, now), "today": meals_today(rows, device.get("history") or [], now),
+            "zone_label": zone_label(zone, now)}
 
 
 def feeder_zone(feeder):
@@ -96,6 +152,7 @@ def schedule_rows(days, model):
                 "name": str(item.get("name") or "Meal")[:80],
                 "portions": portions(item.get("amount"), model),
                 "amount": amount_label(item.get("amount"), model),
+                "cups": cups_label(portions(item.get("amount"), model), model),
                 "paused": day.get("suspended") != 0,
             })
     return sorted(rows, key=lambda row: (row["day"], row["seconds"]))
@@ -114,7 +171,7 @@ def next_meal(rows, now):
         for row in rows:
             if (row["day"] == weekday and not row["paused"]
                     and (offset or row["seconds"] > today_seconds)):
-                return {**row, "date": date.isoformat()}
+                return {**row, "date": date.isoformat(), "is_today": offset == 0}
     return None
 
 
@@ -209,15 +266,28 @@ def history_rows(feeder):
                 "time": clock_time(seconds) if type(seconds) is int and 0 <= seconds < 86400 else "Unknown time",
                 "name": str(item.name or "Feeding")[:80],
                 "amount": amount_label(item.amount, model),
+                "cups": cups_label(portions(item.amount, model), model),
                 "outcome": outcome,
                 "source": {1: "Schedule", 3: "Remote", 4: "Feeder button"}.get(item.src, "PETKIT"),
             })
     return sorted(rows, key=lambda row: (row["date"], row["time"]), reverse=True)[:100]
 
 
+def meals_today(rows, history, now):
+    """Scheduled meals today and how many the cloud reports dispensed; None with none planned."""
+    weekday = (now.weekday() + 1) % 7 + 1
+    planned = sum(1 for row in rows if row["day"] == weekday and not row["paused"])
+    if not planned:
+        return None
+    today = now.strftime("%Y%m%d")
+    done = sum(1 for row in history if row["date"] == today and row["source"] == "Schedule"
+               and row["outcome"] == "Dispensed (cloud report)")
+    return {"done": min(done, planned), "planned": planned}
+
+
 def describe(feeder, raw_plan):
     model = feeder.device_nfo.device_type
-    zone, zone_label, zone_known = feeder_zone(feeder)
+    zone, zone_name, zone_known = feeder_zone(feeder)
     days = raw_plan.get("feedDailyList") if isinstance(raw_plan, dict) else None
     rows = schedule_rows(days, model)
     state = feeder.state
@@ -229,22 +299,24 @@ def describe(feeder, raw_plan):
     supported = model in SUPPORTED_MODELS
     safe = bool(state and state.block in (None, 0) and state.error_code in (None, "", "0")
                 and not state.error_msg)
-    can_feed = supported and online is True and feeding is False and safe and food_low is False
-    return {
+    # A low or unknown food level is a warning on the page, never a block.
+    can_feed = supported and online is True and feeding is False and safe
+    history = history_rows(feeder)
+    return live({
         "id": str(feeder.id), "name": feeder.name or "PETKIT feeder",
-        "model": feeder.device_nfo.modele_name or model.upper(), "model_code": model,
+        "model": feeder.device_nfo.modele_name or MODEL_NAMES.get(model) or model.upper(), "model_code": model,
         "online": online, "feeding": feeding, "food_low": food_low,
         "desiccant_days": state.desiccant_left_days if state else None,
         "supported": supported, "can_feed": can_feed,
         "control_note": (
             "Controls are verified for Fresh Element Solo (D4) only." if not supported else
-            "Feeder must be online, idle, free of faults and reporting food available."
+            "Feeder must be online, idle and free of faults."
         ),
-        "timezone": zone_label, "timezone_known": zone_known,
+        "portion_cups": cups_label(1, model),
+        "timezone": zone_name, "timezone_known": zone_known, "zone": zone_info(zone),
         "schedule": rows, "plan_revision": revision(days),
         "plan_editable": supported and zone_known and editable_plan(days),
         "plan_days": [{"day": day["repeats"], "paused": bool(day["suspended"])}
                       for day in days] if editable_plan(days) else [],
-        "next_meal": next_meal(rows, datetime.now(zone)),
-        "history": history_rows(feeder),
-    }
+        "history": history,
+    })

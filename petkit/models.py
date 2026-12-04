@@ -23,3 +23,5 @@ class ActionDraft(models.Model):
 class DeviceGate(models.Model):
     device_id = models.CharField(primary_key=True, max_length=64)
     last_attempt = models.DateTimeField(null=True)
+    # The amount last fed from the hub (screen or voice): the page's default.
+    last_portions = models.PositiveSmallIntegerField(null=True)

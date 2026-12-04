@@ -5,13 +5,22 @@ import hashlib
 import hmac
 import json
 import logging
+import math
+import uuid
 from datetime import timedelta
 
 from bdh_sdk import ADMIN, ALL_MODES
 from bdh_sdk.settings import as_bool
 from bdh_sdk.storage import app_state
 from django.conf import settings
-from django.db import OperationalError, close_old_connections, transaction
+from django.core.exceptions import ValidationError
+from django.db import (
+    IntegrityError,
+    OperationalError,
+    close_old_connections,
+    transaction,
+)
+from django.db.models import Q
 from django.utils import timezone
 
 from . import cloud, config, domain
@@ -135,6 +144,9 @@ def snapshot():
     stale = age is None or age > MAX_AGE or bool(saved.get("error"))
     selected = selected_id()
     device = next((item["public"] for item in saved.get("devices", []) if item["public"]["id"] == selected), None)
+    if device is not None:
+        # "Today" and the next meal are worked out now, in the feeder's zone, not when it last synced.
+        device = domain.live(device)
     error = saved.get("error") or ""
     if not all(current[:2]):
         error = "Connect your PETKIT account in hub admin settings."
@@ -155,26 +167,117 @@ def snapshot():
 def _usable(mode, kind):
     if mode not in ALL_MODES or (kind == "plan" and mode != ADMIN) or not can_control(mode):
         raise PermissionDenied("Admin access is required." if kind == "plan" else
-                               "Feeding is not permitted. Ask an admin to review guest feeding settings.")
+                               "Feeding is not permitted. Ask an admin to review guest feeding settings.",
+                               reason="Admins only")
     current = snapshot()
     device = current["device"]
     if current["stale"] or current["error"] or device is None:
-        raise Unavailable(current["error"] or "Wait for a complete PETKIT update.")
+        raise Unavailable(current["error"] or "Wait for a complete PETKIT update.", reason="Not ready")
     if not device["supported"]:
-        raise AppError(device["control_note"])
+        raise AppError(device["control_note"], reason="Not supported")
     if kind == "feed" and not device["can_feed"]:
-        raise Unavailable(device["control_note"])
+        raise Unavailable(device["control_note"], reason=not_ready_reason(device))
     if kind == "plan" and (device["online"] is not True or not device["plan_editable"]):
         raise Unavailable("This feeder's schedule cannot be edited safely here. Use the PETKIT app.")
     return device
 
 
-def prepare_feed(count, mode, actor=""):
+def not_ready_reason(device):
+    if device["online"] is False:
+        return "Feeder offline"
+    if device["feeding"] is True:
+        return "Feeding now"
+    return "Feeder not ready"
+
+
+def cooldown_left(device_id=None, now=None):
+    """Whole seconds until the feeder takes another command from the hub (0 when it can)."""
+    gate = DeviceGate.objects.filter(device_id=selected_id() if device_id is None else device_id).first()
+    if gate is None or gate.last_attempt is None:
+        return 0
+    left = (gate.last_attempt + timedelta(seconds=COOLDOWN) - (now or timezone.now())).total_seconds()
+    return max(0, math.ceil(left))
+
+
+def feed_scope(device_id=None):
+    """Ties a hold to the account and feeder on screen; a settings change makes it stale."""
+    device_id = selected_id() if device_id is None else device_id
+    if not device_id:
+        return None
+    return hmac.new(settings.SECRET_KEY.encode(), f"petkit-feed-scope:{binding()}:{device_id}".encode(),
+                    hashlib.sha256).hexdigest()[:32]
+
+
+def feed_state(device=None):
+    """Inline feed controls: the last-used amount, cups per chip and any cooldown."""
+    selected = selected_id()
+    gate = DeviceGate.objects.filter(device_id=selected).first() if selected else None
+    now = timezone.now()
+    left = cooldown_left(selected, now) if selected else 0
+    last = gate.last_portions if gate and gate.last_portions in domain.FEED_CHOICES else 1
+    model = device["model_code"] if device else None
+    return {
+        # Clients keep the newest of these; a reply that started earlier can't undo a cooldown.
+        "as_of": now.timestamp(),
+        "device_id": selected or None,
+        "scope": feed_scope(selected),
+        "cooldown_seconds": left,
+        "cooldown_until": (now + timedelta(seconds=left)).isoformat() if left else None,
+        "last_portions": last,
+        "portion_cups": domain.cups_label(1, model),
+        "choices": [{"portions": count, "cups": domain.cups_label(count, model)}
+                    for count in domain.FEED_CHOICES],
+    }
+
+
+def feed_status(mode):
+    """For a page that is already showing a hold: can it feed right now, and if not why."""
+    current = snapshot()
+    try:
+        _usable(mode, "feed")
+        reason = None
+    except AppError as exc:
+        reason = exc.reason or "Not ready"
+    feed = feed_state(current["device"])
+    return {"feed": feed, "ready": reason is None, "reason": reason}
+
+
+def _intent(value):
+    try:
+        return uuid.UUID(value) if isinstance(value, str) and len(value) == 36 else None
+    except ValueError:
+        return None
+
+
+def feed_now(count, mode, actor="", intent=None, scope=None):
+    """One hold on the page: a single-use draft confirmed at once, with every check of ``confirm``.
+
+    ``intent`` is a fresh id the page makes for each completed hold. It becomes the draft's
+    key, so the same request can never send twice (a replay, a retry after the cooldown or
+    a restart all find it used). ``scope`` is what the page was showing (account and feeder).
+    """
+    if type(count) is not int or count not in domain.FEED_CHOICES:
+        raise AppError("Choose 1 to 5 portions.", reason="Choose an amount")
+    key = _intent(intent)
+    if key is None:
+        raise AppError("This request has no hold id. Nothing was sent.", reason="Not ready")
+    if ActionDraft.objects.filter(pk=key).exists():
+        raise Conflict("This hold has already been used. Nothing more was sent.", reason="Already used")
+    if not isinstance(scope, str) or not hmac.compare_digest(scope, feed_scope() or ""):
+        raise Conflict("The account or feeder changed. Nothing was sent.", reason="Settings changed")
+    if can_control(mode) and cooldown_left():
+        # Checked again, atomically, when the draft is claimed.
+        raise Conflict("Wait two minutes between feeds.", reason="Too soon")
+    draft = prepare_feed(count, mode, actor, pk=key)
+    return confirm(draft.pk, mode, actor)
+
+
+def prepare_feed(count, mode, actor="", pk=None):
     if type(count) is not int or count not in range(1, 6):
         raise AppError("Choose 1 to 5 portions.")
     device = _usable(mode, "feed")
     return _new_draft("feed", device, {"portions": count}, mode, actor,
-                      f'Feed {device["name"]}: {count} portion{"s" if count != 1 else ""}')
+                      f'Feed {device["name"]}: {count} portion{"s" if count != 1 else ""}', pk=pk)
 
 
 def prepare_plan(change, expected_revision, mode, actor=""):
@@ -198,25 +301,43 @@ def prepare_plan(change, expected_revision, mode, actor=""):
                       mode, actor, summary)
 
 
-def _new_draft(kind, device, payload, mode, actor, summary):
-    return ActionDraft.objects.create(
-        kind=kind, device_id=device["id"], model=device["model_code"], binding=binding(),
-        mode=mode, actor=actor, payload=payload, summary=summary[:240],
-        expires_at=timezone.now() + timedelta(minutes=3),
-    )
+def _new_draft(kind, device, payload, mode, actor, summary, pk=None):
+    now = timezone.now()
+    try:
+        with transaction.atomic():
+            return ActionDraft.objects.create(
+                **({"pk": pk} if pk else {}),
+                kind=kind, device_id=device["id"], model=device["model_code"], binding=binding(),
+                mode=mode, actor=actor, payload=payload, summary=summary[:240],
+                expires_at=now + timedelta(minutes=3),
+            )
+    except IntegrityError:
+        raise Conflict("This hold has already been used. Nothing more was sent.", reason="Already used") from None
 
 
-def get_draft(draft_id, mode, actor=""):
+def get_draft(draft_id, mode, actor="", claim_screen=False):
+    """A draft for this screen only.
+
+    A voice draft starts unbound (the assistant doesn't know the screen); the first screen
+    that opens its page (``claim_screen``) owns it, and no other session can open or send it.
+    Known limit, accepted for the beta: the SDK gives apps no screen id, so if another
+    same-role session opens the link first, that session owns the draft instead.
+    """
     try:
         draft = ActionDraft.objects.get(pk=draft_id)
-    except ActionDraft.DoesNotExist:
-        raise AppError("Confirmation not found.") from None
-    if draft.mode != mode or (draft.actor and draft.actor != actor):
-        raise PermissionDenied("Open this confirmation on the screen that requested it.")
+    except (ActionDraft.DoesNotExist, ValidationError):
+        raise AppError("Confirmation not found.", reason="Expired") from None
+    if draft.mode != mode:
+        raise PermissionDenied("Open this confirmation on the screen that requested it.", reason="Other screen")
+    if draft.actor != actor:
+        if not (claim_screen and actor and not draft.actor
+                and ActionDraft.objects.filter(pk=draft.pk, actor="").update(actor=actor) == 1):
+            raise PermissionDenied("Open this confirmation on the screen that requested it.", reason="Other screen")
+        draft.actor = actor
     if draft.binding != binding() or draft.device_id != selected_id():
-        raise Conflict("Account or selected feeder changed. Start again.")
+        raise Conflict("Account or selected feeder changed. Start again.", reason="Settings changed")
     if not can_control(mode) or (draft.kind == "plan" and mode != ADMIN):
-        raise PermissionDenied("You no longer have permission for this action.")
+        raise PermissionDenied("You no longer have permission for this action.", reason="Admins only")
     return draft
 
 
@@ -226,32 +347,53 @@ def _claim(draft_id):
         with transaction.atomic():
             draft = ActionDraft.objects.select_for_update().get(pk=draft_id)
             if draft.state != "draft":
-                raise Conflict("This confirmation has already been used. Check its result; do not retry.")
+                raise Conflict("This confirmation has already been used. Check its result; do not retry.",
+                               reason="Already used")
             if draft.expires_at <= now:
-                raise Conflict("This confirmation expired. Start again.")
-            gate, _ = DeviceGate.objects.select_for_update().get_or_create(device_id=draft.device_id)
-            if gate.last_attempt and now - gate.last_attempt < timedelta(seconds=COOLDOWN):
-                raise Conflict("Wait two minutes between feeder changes. Check the last result before trying again.")
+                raise Conflict("This confirmation expired. Start again.", reason="Expired")
+            gate, _ = DeviceGate.objects.get_or_create(device_id=draft.device_id)
+            previous = gate.last_attempt
+            # The two-minute cooldown is for feeds only; schedule saves neither start nor wait for it.
+            # Compare-and-set in one statement: two screens (Today and voice) can't both pass.
+            if draft.kind == "feed" and not DeviceGate.objects.filter(
+                Q(last_attempt__isnull=True) | Q(last_attempt__lte=now - timedelta(seconds=COOLDOWN)),
+                device_id=draft.device_id,
+            ).update(last_attempt=now):
+                raise Conflict("Wait two minutes between feeds. Check the last result before trying again.",
+                               reason="Too soon")
             if ActionDraft.objects.filter(pk=draft.pk, state="draft").update(
                 state="checking", attempted_at=now,
             ) != 1:
-                raise Conflict("This confirmation has already been used.")
-            gate.last_attempt = now
-            gate.save(update_fields=["last_attempt"])
+                raise Conflict("This confirmation has already been used.", reason="Already used")
+        draft.claimed_at, draft.previous_attempt = now, previous
         return draft
     except OperationalError:
-        raise Conflict("Another feeder action is in progress. This request was not sent.") from None
+        raise Conflict("Another feeder action is in progress. This request was not sent.",
+                       reason="Busy") from None
+
+
+def _release(draft):
+    """Give the cooldown back after a refusal that is guaranteed to have sent nothing.
+
+    Only while the gate still holds this claim's timestamp: a later claim is never undone.
+    Accepted, uncertain and anything past the send stage keep the cooldown. Schedule
+    saves never took it, so there is nothing to give back.
+    """
+    if draft.kind != "feed":
+        return
+    DeviceGate.objects.filter(device_id=draft.device_id, last_attempt=draft.claimed_at).update(
+        last_attempt=draft.previous_attempt)
 
 
 async def _execute(client, draft, authorize_send):
     devices = await cloud.read(client)
     entry = next((item for item in devices if item["public"]["id"] == draft.device_id), None)
     if entry is None or entry["public"]["model_code"] != draft.model:
-        raise Conflict("The feeder is unavailable or its model changed.")
+        raise Conflict("The feeder is unavailable or its model changed.", reason="Feeder not ready")
     device = entry["public"]
     if draft.kind == "feed":
         if not device["can_feed"]:
-            raise Unavailable("The feeder is not ready. No command was sent.")
+            raise Unavailable("The feeder is not ready. No command was sent.", reason=not_ready_reason(device))
         await asyncio.to_thread(authorize_send)
         await cloud.feed(client, draft.device_id, draft.payload["portions"] * 10)
     else:
@@ -280,35 +422,53 @@ def confirm(draft_id, mode, actor=""):
             if not (binding() == draft.binding and selected_id() == draft.device_id
                     and can_control(mode) and (draft.kind != "plan" or mode == ADMIN)
                     and timezone.now() < draft.expires_at):
-                raise PermissionDenied("Account, feeder or permissions changed. No command was sent.")
+                raise PermissionDenied("Account, feeder or permissions changed. No command was sent.",
+                                       reason="Settings changed")
             if ActionDraft.objects.filter(pk=draft.pk, state="checking").update(state="sending") != 1:
-                raise Conflict("This confirmation has already been used.")
+                raise Conflict("This confirmation has already been used.", reason="Already used")
+            if draft.kind == "feed":
+                # The default amount follows what was actually sent, not what was refused.
+                DeviceGate.objects.filter(device_id=draft.device_id).update(
+                    last_portions=draft.payload["portions"])
         finally:
             close_old_connections()
 
     try:
         cloud.bridge.call(_execute, current, draft, authorize_send)
     except AppError as exc:
-        ActionDraft.objects.filter(pk=draft.pk).update(state="rejected", message=str(exc))
+        # Only a draft that never reached the send stage can be called "not sent".
+        if ActionDraft.objects.filter(pk=draft.pk, state="checking").update(
+            state="rejected", message=str(exc),
+        ) == 1:
+            _release(draft)
+            _refresh_after_action()
+            raise
+        message = "Outcome unknown. Check the feeder and PETKIT history before feeding again."
+        ActionDraft.objects.filter(pk=draft.pk).update(state="uncertain", message=message)
         _refresh_after_action()
-        raise
+        return {"state": "uncertain", "message": message, "sent": None}
     except cloud.CloudError:
-        record = ActionDraft.objects.get(pk=draft.pk)
-        uncertain = record.state == "sending"
-        message = ("Outcome unknown. Check the feeder and PETKIT history before feeding again."
-                   if uncertain else "PETKIT preflight failed. No command was sent.")
-        ActionDraft.objects.filter(pk=draft.pk).update(
-            state="uncertain" if uncertain else "rejected", message=message,
-        )
-        log.warning("PETKIT %s %s", draft.kind, "outcome unknown" if uncertain else "preflight failed")
+        # Not sent only if this call itself moves the draft from "checking" to "rejected".
+        # Anything else (sending, or already marked uncertain) may have reached PETKIT.
+        if ActionDraft.objects.filter(pk=draft.pk, state="checking").update(
+            state="rejected", message="PETKIT preflight failed. No command was sent.",
+        ) == 1:
+            _release(draft)
+            log.warning("PETKIT %s preflight failed", draft.kind)
+            _refresh_after_action()
+            return {"state": "rejected", "message": "PETKIT preflight failed. No command was sent.", "sent": False}
+        message = "Outcome unknown. Check the feeder and PETKIT history before feeding again."
+        ActionDraft.objects.filter(pk=draft.pk, state__in=("sending", "uncertain")).update(
+            state="uncertain", message=message)
+        log.warning("PETKIT %s outcome unknown", draft.kind)
         _refresh_after_action()
-        return {"state": "uncertain" if uncertain else "rejected", "message": message}
+        return {"state": "uncertain", "message": message, "sent": None}
     message = ("PETKIT accepted the feed request. Dispensing is not yet confirmed. Check the feeder or history."
                if draft.kind == "feed" else
                "PETKIT accepted the schedule change. Reload after the next sync to verify it.")
     ActionDraft.objects.filter(pk=draft.pk).update(state="accepted", message=message)
     _refresh_after_action()
-    return {"state": "accepted", "message": message}
+    return {"state": "accepted", "message": message, "sent": True}
 
 
 def _refresh_after_action():
