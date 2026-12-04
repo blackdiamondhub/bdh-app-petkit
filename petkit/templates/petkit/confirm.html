@@ -16,9 +16,13 @@
     {% elif portions %}
     <h2>Feed {{ portions }} portion{{ portions|pluralize }}?</h2>
     <p class="pk-amount">{{ cups|default:"" }}{% if cups and model %} &middot; {% endif %}{{ model }}</p>
+    {% if food_warning and can_submit %}
+    <p class="pk-food-warn" id="voice-food"><svg class="pk-warn" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 21h20L12 3z" fill="currentColor"/><path d="M12 10v5M12 18v.01" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/></svg>{{ food_warning }}</p>
+    {% endif %}
     {% if can_submit %}
     <button type="button" id="voice-hold" class="bdh-hold" data-bdh-hold data-hold-pending="Sending"
-            data-url="{% url 'petkit_confirm' draft.pk %}" data-cooldown="{{ cooldown }}"><span class="lbl">Feed {{ portions }} portion{{ portions|pluralize }}</span>{% if cups %}<span class="sub">{{ cups }}</span>{% endif %}</button>
+            data-url="{% url 'petkit_confirm' draft.pk %}" data-status-url="{% url 'petkit_feed_status' %}"
+            data-cooldown="{{ cooldown }}"><span class="lbl">Feed {{ portions }} portion{{ portions|pluralize }}</span>{% if cups %}<span class="sub">{{ cups }}</span>{% endif %}</button>
     {% else %}
     <p class="pk-amount" role="status">{% if draft.message %}{{ draft.message }}{% else %}This request has ended.{% endif %}</p>
     {% endif %}

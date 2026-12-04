@@ -37,9 +37,13 @@ def run_tool(tool_id, args, mode=None):
             count = args.get("portions") or service.feed_state()["last_portions"]
             draft = service.prepare_feed(count, mode)
             amount = f'{NUMBERS.get(count, count)} portion{"s" if count != 1 else ""}'
+            food = (service.snapshot()["device"] or {}).get("food_low")
+            warning = {True: "The feeder says its food is low. ",
+                       None: "The feeder isn't reporting its food level. "}.get(food, "")
             return ToolResult(
                 answer=f"Nothing is sent yet. Say: I've put {amount} on the screen. "
                        "Hold the Feed button for three seconds to send it. "
+                       f"{warning}"
                        "If no screen can show it, no feeding will happen.",
                 show=f"/confirm/{draft.pk}/",
             )

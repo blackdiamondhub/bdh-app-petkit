@@ -1,8 +1,9 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta
 from unittest import skipUnless
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from bdh_sdk import GUEST
 from bdh_sdk.testing import FakeBroker
@@ -16,7 +17,27 @@ from petkit.models import DeviceGate
 from petkit.plugin import spec
 from petkit.tests.test_app import cache, configure, entry
 
-ACCEPTED = {"state": "accepted", "message": "PETKIT accepted the feed request."}
+ACCEPTED = {"state": "accepted", "message": "PETKIT accepted the feed request.", "sent": True}
+UNCERTAIN = {"state": "uncertain", "message": "Outcome unknown.", "sent": None}
+PHONE_WIDTHS = (320, 360, 375, 390, 414, 430)
+# WCAG contrast of an element's text against what is actually painted behind it.
+CONTRAST = """(el) => {
+  const parse = (c) => { const p = c.match(/rgba?\\(([^)]+)\\)/)[1].split(/[\\s,\\/]+/).filter(Boolean).map(Number);
+    return [p[0], p[1], p[2], p.length > 3 ? p[3] : 1]; };
+  const chain = []; for (let n = el; n; n = n.parentElement) chain.unshift(n);
+  let bg = [255, 255, 255], opacity = 1;
+  for (const n of chain) {
+    const s = getComputedStyle(n); const [r, g, b, a] = parse(s.backgroundColor);
+    bg = [r * a + bg[0] * (1 - a), g * a + bg[1] * (1 - a), b * a + bg[2] * (1 - a)];
+    opacity *= Number(s.opacity);
+  }
+  const [r, g, b, a] = parse(getComputedStyle(el).color); const alpha = a * opacity;
+  const fg = [r * alpha + bg[0] * (1 - alpha), g * alpha + bg[1] * (1 - alpha), b * alpha + bg[2] * (1 - alpha)];
+  const lum = (c) => c.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); })
+    .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const [hi, lo] = [lum(fg), lum(bg)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}"""
 # Every element that draws its own text inside the app, with its size and box.
 TEXT_SIZES = """() => Array.from(document.querySelectorAll('.pk *')).filter((el) => {
   const box = el.getBoundingClientRect();
@@ -55,9 +76,32 @@ class BrowserTests(StaticLiveServerTestCase):
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
         self.hold = self.page.locator("#feed-hold")
 
-    def open(self):
+    def open(self, sub="Kitchen feeder"):
         self.page.goto(f'{self.live_server_url}{reverse("petkit_index")}')
-        self.page.wait_for_function("document.getElementById('device-sub').textContent === 'Kitchen feeder'")
+        self.page.wait_for_function("(sub) => document.getElementById('device-sub').textContent === sub &&"
+                                    " document.getElementById('device-name').textContent !== 'Feeder'", arg=sub)
+
+    def use_page(self, **options):
+        """A fresh page with its own context options (time zone, touch)."""
+        context = self.browser.new_context(**{"viewport": {"width": 1920, "height": 1080}, **options})
+        self.addCleanup(context.close)
+        self.page = context.new_page()
+        self.page.on("pageerror", lambda error: self.errors.append(str(error)))
+        self.hold = self.page.locator("#feed-hold")
+
+    def voice(self, portions=2):
+        draft = db(service.prepare_feed, portions, GUEST)
+        self.page.goto(f'{self.live_server_url}{reverse("petkit_confirmation", args=[draft.pk])}')
+        self.page.wait_for_function("document.getElementById('voice-hold').dataset.hold === 'idle'")
+        return self.page.locator("#voice-hold")
+
+    def settle(self, locator, state):
+        locator.evaluate("(el, s) => new Promise((done) => { const t = setInterval(() => {"
+                         " if (el.dataset.hold === s) { clearInterval(t); done(); } }, 50); })", state)
+
+    def center(self, locator):
+        box = locator.bounding_box()
+        return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
 
     def label(self):
         return self.hold.locator(".lbl").inner_text()
@@ -90,34 +134,69 @@ class BrowserTests(StaticLiveServerTestCase):
         self.assertEqual(self.page.locator(".pk-chip[aria-checked=true]").inner_text().split(), ["1", "0.1", "cup"])
         self.assertEqual(self.label(), "Feed 1 portion")
         self.assertEqual(self.hold.locator(".sub").inner_text(), "0.1 cup")
+        self.assertRegex(self.page.locator("#today-meals").inner_text(), r"^\d of 1 meal$")
+        # The hold keeps the SDK's hub blue by day, not the petkit accent.
+        self.assertEqual(self.hold.evaluate("el => getComputedStyle(el).backgroundColor"), "rgb(29, 111, 192)")
+        self.assertGreaterEqual(self.page.locator("#online-text").evaluate(CONTRAST), 4.5)
         self.assertFalse(self.page.evaluate("document.body.classList.contains('theme-night')"))
         self.night.stop()
         with patch("petkit.views.is_night", return_value=True):
             self.open()
             self.assertTrue(self.page.evaluate("document.body.classList.contains('theme-night')"))
+            self.assertGreaterEqual(self.page.locator("#online-text").evaluate(CONTRAST), 4.5)
         self.night.start()
         self.assertEqual(self.errors, [])
 
-    def test_phone_tabs_are_touch_sized_and_nothing_overflows(self):
-        self.page.set_viewport_size({"width": 390, "height": 844})
-        self.open()
-        self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), 390)
-        # scrollWidth misses boxes that spill into the page padding; check every box
-        # against #petkit-app's content box.
-        wide = self.page.evaluate(
-            "(() => { const app = document.getElementById('petkit-app');"
-            " const edge = app.getBoundingClientRect().right - parseFloat(getComputedStyle(app).paddingRight);"
-            " return Array.from(app.querySelectorAll('*'))"
-            ".filter(e => e.getClientRects().length && e.getBoundingClientRect().right > edge + 0.5)"
-            ".map(e => e.className || e.tagName); })()"
-        )
-        self.assertEqual(wide, [])
-        for tab in self.page.get_by_role("tab").all():
-            box = tab.bounding_box()
-            self.assertGreaterEqual(box["width"], 48, tab.inner_text())
-            self.assertGreaterEqual(box["height"], 48, tab.inner_text())
-        for chip in self.page.locator(".pk-chip").all():
-            self.assertGreaterEqual(chip.bounding_box()["height"], 48)
+    def test_phone_tabs_chips_and_facts_fit_every_phone_width(self):
+        for width in PHONE_WIDTHS:
+            with self.subTest(width=width):
+                self.page.set_viewport_size({"width": width, "height": 844})
+                self.open()
+                self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), width)
+                # scrollWidth misses boxes that spill into the page padding; check every box
+                # against #petkit-app's content box.
+                wide = self.page.evaluate(
+                    "(() => { const app = document.getElementById('petkit-app');"
+                    " const edge = app.getBoundingClientRect().right - parseFloat(getComputedStyle(app).paddingRight);"
+                    " return Array.from(app.querySelectorAll('*'))"
+                    ".filter(e => e.getClientRects().length && e.getBoundingClientRect().right > edge + 0.5)"
+                    ".map(e => e.className || e.tagName); })()"
+                )
+                self.assertEqual(wide, [])
+                for tab in self.page.get_by_role("tab").all():
+                    box = tab.bounding_box()
+                    self.assertGreaterEqual(box["width"], 48, tab.inner_text())
+                    self.assertGreaterEqual(box["height"], 48, tab.inner_text())
+                for chip in self.page.locator(".pk-chip").all():
+                    box = chip.bounding_box()
+                    self.assertGreaterEqual(box["width"], 48, chip.inner_text())
+                    self.assertGreaterEqual(box["height"], 48, chip.inner_text())
+                    small = chip.locator("small")
+                    self.assertLessEqual(small.evaluate("el => el.scrollWidth - el.clientWidth"), 0)
+                # Facts read as rows: label on the left, value on the right, one line each.
+                for row in self.page.locator(".pk-facts > div:not([hidden])").all():
+                    label, value = row.locator("span").first.bounding_box(), row.locator("b").bounding_box()
+                    self.assertGreaterEqual(row.bounding_box()["height"], 28)
+                    self.assertAlmostEqual(label["y"] + label["height"] / 2, value["y"] + value["height"] / 2, delta=4)
+                    self.assertGreater(value["x"], label["x"] + label["width"])
+                # Short labels never break mid-phrase ("Feed / now", "0.1 / cup").
+                for selector in ("#feed-heading", "#portion-cups"):
+                    one_line = self.page.evaluate(
+                        "s => { const e = document.querySelector(s); const lh = parseFloat(getComputedStyle(e).lineHeight)"
+                        " || parseFloat(getComputedStyle(e).fontSize) * 1.3; return e.getClientRects().length === 1"
+                        " && e.getBoundingClientRect().height < lh * 1.5; }", selector)
+                    self.assertTrue(one_line, f"{selector} wraps at {width}px")
+        self.assertEqual(self.errors, [])
+
+    def test_model_name_is_shown_once_when_the_feeder_is_named_after_it(self):
+        for name, sub in ((" fresh element SOLO ", ""), ("Kitchen feeder", "Kitchen feeder")):
+            with self.subTest(name=name):
+                device = entry()
+                device["public"]["name"] = name
+                cache([device])
+                self.open(sub=sub)
+                self.assertEqual(self.page.locator("#device-name").inner_text(), "Fresh Element Solo")
+                self.assertEqual(self.page.locator("#device-sub").is_visible(), bool(sub))
         self.assertEqual(self.errors, [])
 
     def test_mouse_hold_feeds_once_and_short_or_slid_presses_do_not(self):
@@ -134,6 +213,8 @@ class BrowserTests(StaticLiveServerTestCase):
             self.page.wait_for_function("document.getElementById('feed-hold').dataset.hold === 'ok'")
             self.assertEqual(feed.call_count, 1)
             self.assertEqual(feed.call_args.args[:2], (2, GUEST))
+            self.assertRegex(feed.call_args.kwargs["intent"], r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab]")
+            self.assertEqual(feed.call_args.kwargs["scope"], db(service.feed_scope))
         self.assertEqual(self.label(), "Sent")
         self.assertEqual(self.errors, [])
 
@@ -198,4 +279,217 @@ class BrowserTests(StaticLiveServerTestCase):
             self.page.wait_for_function("document.getElementById('voice-hold').dataset.hold === 'ok'")
             self.assertEqual(confirm.call_count, 1)
         self.assertEqual(self.page.locator("#voice-cancel").inner_text(), "Back")
+        self.assertEqual(self.errors, [])
+
+    def spy_toasts(self):
+        self.page.evaluate("window.__toasts = []; const t = window.bdh.toast;"
+                           " window.bdh.toast = (m, l) => { window.__toasts.push([m, l]); if (t) t(m, l); };")
+
+    def outcome(self, locator):
+        sub = locator.locator(".sub")
+        text = sub.inner_text().strip() if sub.count() else ""
+        return (locator.get_attribute("data-hold"), locator.locator(".lbl").inner_text().strip(),
+                text or None, self.page.evaluate("window.__toasts.pop() || null"))
+
+    @staticmethod
+    def fake(status, kind, body):
+        # Playwright passes (route, request) to two-argument handlers, so bind with a closure.
+        def handler(route):
+            route.fulfill(status=status, content_type=kind, body=body)
+        return handler
+
+    def test_results_follow_the_no_send_contract_on_both_surfaces(self):
+        refused = {"side_effect": service.Unavailable("Feeder is offline.", reason="Feeder offline")}
+        cases = (
+            (refused, None, ("err", "Not sent", "Feeder offline", ["Not sent: Feeder offline", "error"])),
+            ({"return_value": UNCERTAIN}, None,
+             ("maybe", "No reply", "Check the bowl", ["PETKIT didn't confirm. Check the bowl.", "warning"])),
+            ({"return_value": ACCEPTED}, None, ("ok", "Sent", None, None)),
+            # Not this app's reply, whatever it says: it may have sent.
+            ({"return_value": ACCEPTED}, (502, "text/html", "<h1>Bad gateway</h1>"),
+             ("maybe", "No reply", "Check the bowl", ["PETKIT didn't confirm. Check the bowl.", "warning"])),
+            ({"return_value": ACCEPTED}, (503, "application/json", '{"error": "Unavailable", "sent": false}'),
+             ("maybe", "No reply", "Check the bowl", ["PETKIT didn't confirm. Check the bowl.", "warning"])),
+        )
+        for surface, target in (("today", "petkit.service.feed_now"), ("voice", "petkit.service.confirm")):
+            for index, (mock, proxy, expected) in enumerate(cases):
+                with self.subTest(surface=surface, case=index):
+                    if surface == "today":
+                        self.open()
+                        locator = self.hold
+                    else:
+                        locator = self.voice()
+                    self.spy_toasts()
+                    if proxy:
+                        self.page.route("**/send/" if surface == "voice" else "**/feed/", self.fake(*proxy))
+                    with patch(target, **mock):
+                        self.press(locator, 3300)
+                        self.settle(locator, expected[0])
+                        got = self.outcome(locator)
+                    self.page.unroute_all()
+                    if surface == "voice" and expected[3] is None:
+                        got = got[:3] + (None,)
+                    self.assertEqual(got[:3], expected[:3])
+                    if expected[3] is not None:
+                        self.assertEqual(got[3], expected[3])
+        self.assertEqual(self.errors, [])
+
+    def test_old_webview_without_newer_apis_still_feeds(self):
+        self.page.add_init_script("delete Element.prototype.replaceChildren; delete window.AbortController;")
+        self.open()
+        self.assertFalse(self.page.evaluate("'replaceChildren' in Element.prototype || 'AbortController' in window"))
+        self.page.get_by_role("tab", name="Schedule", exact=True).click()
+        self.assertGreater(self.page.locator("#meal-list > *").count(), 0)
+        self.page.get_by_role("tab", name="Today", exact=True).click()
+        with patch("petkit.service.feed_now", return_value=ACCEPTED) as feed:
+            self.press(self.hold, 3300)
+            self.settle(self.hold, "ok")
+        self.assertEqual(feed.call_count, 1)
+        self.assertEqual(self.errors, [])
+
+    def test_touch_and_pen_holds_feed_and_short_or_slid_ones_do_not(self):
+        self.use_page(has_touch=True)
+        self.open()
+        cdp = self.page.context.new_cdp_session(self.page)
+        x, y = self.center(self.hold)
+
+        def touch(ms, slide=0):
+            cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})
+            if slide:
+                self.page.wait_for_timeout(200)
+                cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": x, "y": y - slide}]})
+            self.page.wait_for_timeout(ms)
+            cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+
+        def pen(ms):
+            point = {"x": x, "y": y, "button": "left", "clickCount": 1, "pointerType": "pen"}
+            cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", **point, "button": "none"})
+            cdp.send("Input.dispatchMouseEvent", {"type": "mousePressed", **point})
+            self.page.wait_for_timeout(ms)
+            cdp.send("Input.dispatchMouseEvent", {"type": "mouseReleased", **point})
+
+        with patch("petkit.service.feed_now", return_value=ACCEPTED) as feed:
+            touch(300)
+            touch(3300, slide=120)
+            self.page.wait_for_timeout(300)
+            feed.assert_not_called()
+            self.assertEqual(self.hold.get_attribute("data-hold"), "idle")
+            touch(3300)
+            self.settle(self.hold, "ok")
+            self.assertEqual(feed.call_count, 1)
+            self.page.evaluate("window.bdh.hold.state(document.getElementById('feed-hold'), 'idle')")
+            pen(600)
+            self.page.wait_for_timeout(300)
+            self.assertEqual(feed.call_count, 1)
+            pen(3300)
+            self.settle(self.hold, "ok")
+            self.assertEqual(feed.call_count, 2)
+        self.assertEqual(self.errors, [])
+
+    def test_a_hold_in_progress_stops_when_feeding_becomes_unavailable(self):
+        self.open()
+        x, y = self.center(self.hold)
+        with patch("petkit.service.feed_now", return_value=ACCEPTED) as feed:
+            self.page.mouse.move(x, y)
+            self.page.mouse.down()
+            self.page.wait_for_timeout(500)
+            cache([entry(pim=0)])
+            self.page.evaluate("document.getElementById('refresh').click()")
+            self.page.wait_for_function("document.querySelector('#feed-hold .lbl').textContent === 'Feeder offline'")
+            self.page.wait_for_timeout(3000)
+            self.page.mouse.up()
+            self.page.wait_for_timeout(300)
+            feed.assert_not_called()
+        self.assertEqual(self.errors, [])
+
+    def test_voice_hold_rechecks_and_stops_for_another_screens_feed_or_an_offline_feeder(self):
+        for change, label in ((lambda: db(DeviceGate.objects.create, device_id="123", last_attempt=timezone.now()),
+                               "Next feed"), (lambda: cache([entry(pim=0)]), "Feeder offline")):
+            with self.subTest(label=label):
+                db(DeviceGate.objects.all().delete)
+                cache()
+                voice = self.voice()
+                change()
+                with patch("petkit.service.confirm", return_value=ACCEPTED) as confirm:
+                    self.press(voice, 3500)
+                    self.page.wait_for_timeout(300)
+                    confirm.assert_not_called()
+                self.assertTrue(voice.locator(".lbl").inner_text().startswith(label))
+                self.assertTrue(voice.is_disabled())
+        self.assertEqual(self.errors, [])
+
+    def test_an_older_status_reply_cannot_undo_a_cooldown(self):
+        stale = {"on": False}
+
+        def fed(*args, **kwargs):
+            DeviceGate.objects.update_or_create(device_id="123", defaults={"last_attempt": timezone.now()})
+            return ACCEPTED
+
+        def state(route):
+            response = route.fetch()
+            body = response.json()
+            if stale["on"] and body.get("feed"):
+                # A reply computed before the feed, arriving after it.
+                body["feed"].update(as_of=1, cooldown_seconds=0, cooldown_until=None)
+            route.fulfill(response=response, json=body)
+
+        self.page.route("**/state/", state)
+        self.open()
+        with patch("petkit.service.feed_now", side_effect=fed):
+            stale["on"] = True
+            self.press(self.hold, 3300)
+            self.settle(self.hold, "ok")
+        self.page.wait_for_function(
+            "document.querySelector('#feed-hold .lbl').textContent.startsWith('Next feed')", timeout=8000)
+        self.page.get_by_role("button", name="Refresh", exact=True).click()
+        self.page.wait_for_timeout(800)
+        self.assertTrue(self.label().startswith("Next feed"), self.label())
+        self.assertEqual(self.errors, [])
+
+    def test_times_follow_the_feeder_and_hub_zones_not_the_browser(self):
+        self.use_page(timezone_id="Pacific/Kiritimati")
+        with patch("petkit.views.hub_zone", return_value="America/Los_Angeles"):
+            self.open()
+            state = self.page.evaluate(
+                "fetch(document.getElementById('petkit-app').dataset.stateUrl).then((r) => r.json())")
+            self.page.get_by_role("button", name="Refresh", exact=True).click()
+            self.page.wait_for_timeout(500)
+            sync = self.page.locator("#sync-label").inner_text()
+        updated = datetime.fromtimestamp(state["updated_at"], ZoneInfo("America/Los_Angeles"))
+        self.assertIn(f"{updated.hour % 12 or 12}:{updated.minute:02d}", sync)
+        upcoming = state["device"]["next_meal"]
+        detail = self.page.locator("#next-detail").inner_text()
+        self.assertEqual(detail.startswith(upcoming["day_name"]), not upcoming["is_today"], detail)
+        self.page.get_by_role("tab", name="Schedule", exact=True).click()
+        self.assertIn(state["device"]["zone_label"], ("PST (UTC-8)", "PDT (UTC-7)"))
+        self.assertEqual(self.page.locator("#schedule-note").inner_text(), f'Times are {state["device"]["zone_label"]}')
+        self.assertEqual(self.errors, [])
+
+    def test_unknown_food_is_amber_when_reported_live_and_plain_when_stale(self):
+        cache([entry(food=None)])
+        self.open()
+        food = self.page.locator("#food-status")
+        self.assertEqual(food.inner_text(), "Unknown")
+        self.assertEqual(food.locator("svg").count(), 1)
+        self.assertTrue(self.hold.is_enabled())
+        for night in (False, True):
+            self.page.evaluate("(n) => document.body.classList.toggle('theme-night', n)", night)
+            self.assertGreaterEqual(food.evaluate(CONTRAST), 4.5)
+        cache([entry(food=None)], updated_at=timezone.now().timestamp() - 3600)
+        self.page.get_by_role("button", name="Refresh", exact=True).click()
+        self.page.wait_for_function("document.querySelector('#food-status svg') === null")
+        self.assertEqual(food.inner_text(), "Unknown")
+        self.assertEqual(self.errors, [])
+
+    def test_voice_food_warning_is_amber_and_spaced_from_the_hold(self):
+        for food, text in ((0, "Food low"), (None, "Food level unknown")):
+            with self.subTest(food=food):
+                cache([entry(food=food)])
+                hold = self.voice()
+                warn = self.page.locator("#voice-food")
+                self.assertEqual(warn.inner_text().strip(), text)
+                self.assertEqual(warn.locator("svg").count(), 1)
+                self.assertGreaterEqual(warn.evaluate(CONTRAST), 4.5)
+                gap = hold.bounding_box()["y"] - (warn.bounding_box()["y"] + warn.bounding_box()["height"])
+                self.assertGreaterEqual(gap, 12)
         self.assertEqual(self.errors, [])

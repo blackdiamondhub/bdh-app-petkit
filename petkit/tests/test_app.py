@@ -4,6 +4,7 @@ import inspect
 import json
 import re
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -88,11 +89,40 @@ class DomainTests(SimpleTestCase):
             self.assertFalse(entry(model)["public"]["can_feed"])
             self.assertIn("PETKIT units", domain.amount_label(30, model))
 
-    def test_unknown_busy_unknown_food_and_faults_disable_feeding(self):
+    def test_busy_offline_and_faults_disable_feeding_but_unknown_food_does_not(self):
         for state in ({"pim": None}, {"feeding": None}, {"feeding": 1},
-                      {"food": None}, {"food": 99}, {"block": 1}, {"errorCode": "1"}):
+                      {"block": 1}, {"errorCode": "1"}):
             with self.subTest(state=state):
                 self.assertFalse(entry(**state)["public"]["can_feed"])
+        for state in ({"food": None}, {"food": 99}):
+            with self.subTest(state=state):
+                device = entry(**state)["public"]
+                self.assertTrue(device["can_feed"])
+                self.assertIsNone(device["food_low"])
+                self.assertNotIn("food level", device["control_note"])
+
+    def test_zone_label_uses_letters_only_when_the_zone_has_them(self):
+        winter = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo("UTC"))
+        cases = {ZoneInfo("America/Vancouver"): "PST (UTC-8)", ZoneInfo("Asia/Tokyo"): "JST (UTC+9)",
+                 ZoneInfo("Asia/Kolkata"): "IST (UTC+5:30)", ZoneInfo("America/Sao_Paulo"): "UTC-3",
+                 ZoneInfo("UTC"): "UTC", domain.timezone(timedelta(hours=9)): "UTC+9"}
+        for zone, label in cases.items():
+            with self.subTest(zone=str(zone)):
+                self.assertEqual(domain.zone_label(zone, winter), label)
+        self.assertEqual(entry()["public"]["zone"], {"name": "America/Vancouver"})
+        self.assertEqual(domain.zone_from({"offset_minutes": 540}).utcoffset(None), timedelta(hours=9))
+        self.assertEqual(domain.zone_from({"name": "Not/AZone"}), ZoneInfo(domain.settings.TIME_ZONE))
+
+    def test_today_and_next_meal_are_the_feeders_day_not_the_hubs(self):
+        # 20:00 UTC on Friday 4 Dec: Friday noon in Vancouver, already Saturday 05:00 in Tokyo.
+        moment = datetime(2026, 12, 4, 20, tzinfo=ZoneInfo("UTC"))
+        device = entry()["public"]
+        tokyo = domain.live({**device, "zone": {"name": "Asia/Tokyo"}}, moment)
+        vancouver = domain.live(device, moment)
+        self.assertEqual((tokyo["next_meal"]["date"], tokyo["next_meal"]["is_today"]), ("2026-12-05", True))
+        self.assertEqual((vancouver["next_meal"]["date"], vancouver["next_meal"]["is_today"]), ("2026-12-05", False))
+        self.assertEqual(tokyo["zone_label"], "JST (UTC+9)")
+        self.assertEqual(vancouver["zone_label"], "PST (UTC-8)")
 
     def test_low_food_still_feeds_and_is_reported_low(self):
         device = entry(food=0)["public"]
@@ -477,8 +507,8 @@ class AppTests(TransactionTestCase):
         with self.assertRaises(service.Conflict):
             service.confirm(draft.pk, ADMIN)
 
-    def test_selected_model_offline_food_and_permissions_are_rechecked_live(self):
-        for fresh in ([entry("d4h")], [entry(pim=0)], [entry(food=None)], [entry(feeding=1)], []):
+    def test_selected_model_offline_busy_and_permissions_are_rechecked_live(self):
+        for fresh in ([entry("d4h")], [entry(pim=0)], [entry(feeding=1)], [entry(errorCode="1")], []):
             with self.subTest(fresh=fresh):
                 cache()
                 DeviceGate.objects.all().delete()
@@ -487,6 +517,30 @@ class AppTests(TransactionTestCase):
                     self.run_confirmation(draft, fresh=fresh)
                 draft.refresh_from_db()
                 self.assertEqual(draft.state, "rejected")
+
+    def test_unknown_food_in_the_live_preflight_still_sends(self):
+        draft = service.prepare_feed(1, ADMIN)
+        result, send, _ = self.run_confirmation(draft, fresh=[entry(food=None)])
+        self.assertEqual(result["state"], "accepted")
+        send.assert_awaited_once()
+
+    def test_a_refusal_after_the_send_stage_is_uncertain_not_sent_false(self):
+        draft = service.prepare_feed(1, ADMIN)
+        result, _send, _ = self.run_confirmation(draft, feed_error=service.Unavailable("late", reason="Busy"))
+        self.assertEqual((result["state"], result["sent"]), ("uncertain", None))
+        draft.refresh_from_db()
+        self.assertEqual(draft.state, "uncertain")
+
+    def test_snapshot_recomputes_time_dependent_fields_when_read(self):
+        device = entry()
+        device["public"]["next_meal"] = {"stale": True}
+        device["public"]["today"] = {"done": 9, "planned": 9}
+        cache([device])
+        current = service.snapshot()["device"]
+        self.assertNotIn("stale", current["next_meal"])
+        self.assertIn("is_today", current["next_meal"])
+        self.assertNotEqual(current["today"], {"done": 9, "planned": 9})
+        self.assertIn(current["zone_label"], ("PST (UTC-8)", "PDT (UTC-7)"))
 
     def test_revocation_while_preflight_is_inflight_blocks_the_command(self):
         self.broker.settings[("petkit", "guest_control")] = True
@@ -605,7 +659,10 @@ class PageGuardTests(SimpleTestCase):
         css = (self.root / "static/petkit/app.css").read_text()
         for token in set(re.findall(r"\.([a-zA-Z][\w-]*)", re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL))):
             with self.subTest(css=token):
-                self.assertTrue(token.startswith("pk") or token in {"bdh-hold", "petkit-page", "theme-night"}, token)
+                self.assertTrue(token.startswith("pk") or token in {"content-wrapper", "petkit-page", "theme-night"},
+                                token)
+        # The hold button keeps the SDK's own colours (hub blue by day).
+        self.assertNotIn("--bdh-hold", css)
 
     def test_no_instructional_or_unit_less_text(self):
         for name, text in self.sources().items():
@@ -657,9 +714,10 @@ class FeedHoldTests(TransactionTestCase):
             target.start()
             self.addCleanup(target.stop)
 
-    def post(self, portions, client=None):
-        return (client or self.client).post(reverse("petkit_feed"), {"portions": portions},
-                                            content_type="application/json")
+    def post(self, portions, client=None, intent=None, scope=None):
+        body = {"intent": intent or str(uuid.uuid4()), "portions": portions,
+                "scope": service.feed_scope() if scope is None else scope}
+        return (client or self.client).post(reverse("petkit_feed"), body, content_type="application/json")
 
     def state(self):
         cache()
@@ -739,10 +797,160 @@ class FeedHoldTests(TransactionTestCase):
 
     def test_not_ready_feeder_is_refused_with_a_short_reason(self):
         for devices, reason in (([entry(pim=0)], "Feeder offline"), ([entry(feeding=1)], "Feeding now"),
-                                ([entry(food=None)], "Feeder not ready")):
+                                ([entry(errorCode="1")], "Feeder not ready")):
             with self.subTest(reason=reason):
                 cache(devices)
                 response = self.post(1)
                 self.assertEqual(response.status_code, 503)
                 self.assertEqual(response.json()["reason"], reason)
+                self.assertEqual((response.json()["app"], response.json()["sent"]), ("petkit", False))
         self.sent.assert_not_awaited()
+
+    def test_unknown_food_warns_and_still_feeds(self):
+        cache([entry(food=None)])
+        with patch.object(cloud, "read", new=AsyncMock(return_value=[entry(food=None)])):
+            response = self.post(1)
+        self.assertEqual(response.status_code, 200)
+        self.sent.assert_awaited_once()
+
+    def test_replayed_hold_never_sends_twice_even_after_the_cooldown(self):
+        intent = str(uuid.uuid4())
+        self.assertEqual(self.post(2, intent=intent).status_code, 200)
+        cache()
+        # The cooldown is over and the worker restarted: only the database remembers.
+        DeviceGate.objects.update(last_attempt=timezone.now() - timedelta(minutes=10))
+        with patch.object(service, "cooldown_left", return_value=0):
+            replay = self.post(2, intent=intent)
+        self.assertEqual(replay.status_code, 409)
+        self.assertEqual((replay.json()["reason"], replay.json()["sent"]), ("Already used", False))
+        self.sent.assert_awaited_once()
+        for bad in ("", "not-a-uuid", None, 7):
+            with self.subTest(intent=bad):
+                response = self.client.post(reverse("petkit_feed"),
+                                            {"intent": bad, "portions": 1, "scope": service.feed_scope()},
+                                            content_type="application/json")
+                self.assertEqual(response.status_code, 400)
+        self.sent.assert_awaited_once()
+
+    def test_a_hold_for_another_account_or_feeder_is_refused(self):
+        scope = service.feed_scope()
+        self.assertEqual(len(scope), 32)
+        for change in (("device_id", "456"), ("password", "changed")):
+            with self.subTest(change=change[0]):
+                if change[0] == "device_id":
+                    self.broker.settings[("petkit", "device_id")] = change[1]
+                else:
+                    self.broker.secrets[("petkit", "password")] = change[1]
+                self.assertNotEqual(service.feed_scope(), scope)
+                response = self.post(1, scope=scope)
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual((response.json()["reason"], response.json()["sent"]), ("Settings changed", False))
+                configure(self.broker, guest=True)
+        self.assertEqual(self.post(1, scope="").status_code, 409)
+        self.sent.assert_not_awaited()
+
+    def test_today_and_voice_cannot_both_send(self):
+        voice = service.prepare_feed(2, GUEST)
+        self.assertEqual(self.post(1).status_code, 200)
+        cache()
+        with self.assertRaises(service.Conflict) as refused:
+            service.confirm(voice.pk, GUEST)
+        self.assertEqual(refused.exception.reason, "Too soon")
+        self.sent.assert_awaited_once()
+
+    def test_racing_surfaces_send_at_most_once(self):
+        voice = service.prepare_feed(2, GUEST)
+        barrier = threading.Barrier(2)
+
+        def run(job):
+            close_old_connections()
+            try:
+                barrier.wait(timeout=5)
+                return job()
+            except Exception as exc:  # noqa: BLE001 - a refusal or a locked database both mean "not sent"
+                return exc
+            finally:
+                close_old_connections()
+
+        jobs = (lambda: service.feed_now(1, GUEST, "", intent=str(uuid.uuid4()), scope=service.feed_scope()),
+                lambda: service.confirm(voice.pk, GUEST))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(run, jobs))
+        self.assertLessEqual(self.sent.await_count, 1)
+        self.assertLessEqual(sum(1 for result in results if isinstance(result, dict)), 1)
+
+    def test_the_default_amount_changes_only_when_a_feed_is_sent(self):
+        self.assertEqual(self.post(2).status_code, 200)
+        cache()
+        DeviceGate.objects.update(last_attempt=timezone.now() - timedelta(minutes=3))
+        with patch.object(cloud, "read", new=AsyncMock(return_value=[entry(pim=0)])):
+            refused = self.post(5)
+        self.assertEqual((refused.status_code, refused.json()["sent"]), (503, False))
+        self.assertEqual(self.state()["last_portions"], 2)
+        DeviceGate.objects.update(last_attempt=timezone.now() - timedelta(minutes=3))
+        self.sent.side_effect = cloud.CloudError("timeout after sending")
+        unsure = self.post(4)
+        self.assertEqual((unsure.json()["state"], unsure.json()["sent"]), ("uncertain", None))
+        # It may have dispensed, so it is the amount offered next.
+        self.assertEqual(self.state()["last_portions"], 4)
+
+    def test_every_reply_says_whether_anything_was_sent(self):
+        ok = self.post(1).json()
+        self.assertEqual((ok["app"], ok["sent"], ok["state"]), ("petkit", True, "accepted"))
+        self.assertIn("as_of", ok["feed"])
+        cache()
+        busy = self.post(1).json()
+        self.assertEqual((busy["app"], busy["sent"]), ("petkit", False))
+        draft = service.prepare_feed(1, GUEST)
+        self.client.get(reverse("petkit_confirmation", args=[draft.pk]))
+        refused = self.client.post(reverse("petkit_confirm", args=[draft.pk]), {}, content_type="application/json")
+        self.assertEqual((refused.status_code, refused.json()["sent"]), (409, False))
+
+    def test_voice_request_belongs_to_the_first_screen_that_opens_it(self):
+        draft = service.prepare_feed(2, GUEST)
+        page = reverse("petkit_confirmation", args=[draft.pk])
+        send = reverse("petkit_confirm", args=[draft.pk])
+        # Not opened anywhere yet: a POST can't claim it.
+        early = Client().post(send, {}, content_type="application/json")
+        self.assertEqual(early.status_code, 403)
+        self.assertIn("data-bdh-hold", self.client.get(page).content.decode())
+        other = Client()
+        stolen = other.get(page)
+        self.assertEqual(stolen.status_code, 403)
+        self.assertNotIn("data-bdh-hold", stolen.content.decode())
+        self.assertEqual(other.post(send, {}, content_type="application/json").status_code, 403)
+        self.sent.assert_not_awaited()
+        self.assertEqual(self.client.post(send, {}, content_type="application/json").status_code, 200)
+        self.sent.assert_awaited_once()
+
+    def test_feed_status_reports_readiness_without_syncing(self):
+        url = reverse("petkit_feed_status")
+        with patch.object(worker, "refresh") as refresh:
+            body = self.client.get(url).json()
+        refresh.assert_not_called()
+        self.assertEqual((body["app"], body["ready"], body["reason"]), ("petkit", True, None))
+        self.assertEqual(body["feed"]["cooldown_seconds"], 0)
+        cache([entry(pim=0)])
+        self.assertEqual(self.client.get(url).json()["reason"], "Feeder offline")
+        cache()
+        self.assertEqual(self.post(1).status_code, 200)
+        cache()
+        self.assertGreater(self.client.get(url).json()["feed"]["cooldown_seconds"], 100)
+        self.broker.settings[("petkit", "guest_control")] = False
+        self.assertEqual(self.client.get(url).json()["reason"], "Admins only")
+
+    def test_voice_page_and_answer_warn_about_low_or_unknown_food(self):
+        for food, line, spoken in ((0, "Food low", "The feeder says its food is low."),
+                                   (None, "Food level unknown", "The feeder isn't reporting its food level."),
+                                   (1, None, None)):
+            with self.subTest(food=food):
+                cache([entry(food=food)])
+                result = assistant.run_tool("prepare_feed", {"portions": 1}, mode=GUEST)
+                draft = ActionDraft.objects.latest("created_at")
+                page = self.client.get(reverse("petkit_confirmation", args=[draft.pk])).content.decode()
+                if line:
+                    self.assertIn(spoken, result.answer)
+                    self.assertIn(f"</svg>{line}</p>", page)
+                else:
+                    self.assertNotIn("food", result.answer.lower())
+                    self.assertNotIn('id="voice-food"', page)
