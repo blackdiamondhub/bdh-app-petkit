@@ -31,7 +31,7 @@ D4 controls use **1 to 5 portions**, encoded as PETKIT amounts 10 to 50. PETKIT
 rates one D4 portion at 1/10 cup, so the page shows 0.1 to 0.5 cup under each
 amount. Manual feeding is five amount chips (the last amount used is selected)
 and one three-second hold button; the hub then waits two minutes, with a countdown,
-before taking another feeder command. Low food warns but still feeds. No camera, microphone, pet profiles, media
+before taking another feed. Schedule saves don't start or wait for this cooldown. Low food warns but still feeds. No camera, microphone, pet profiles, media
 downloads or bowl-consumption tracking is enabled. History initially reflects
 the current feeder-local day returned by PETKIT.
 
@@ -56,8 +56,8 @@ also bind to the requesting screen session. Guest permissions and account/device
 selection are read uncached and checked again immediately before sending.
 
 Confirmations expire after three minutes and are durably single-use. A
-transactional, per-device two-minute cooldown protects against repeat holds,
-parallel drafts and process restarts. Device mutations have **one transport
+transactional, per-device two-minute cooldown on **feeds** protects against repeat
+holds, parallel drafts and process restarts; schedule saves are not subject to it. Device mutations have **one transport
 attempt**, overriding retries inside the pinned library. Interrupted or timed-out
 requests are never automatically replayed.
 

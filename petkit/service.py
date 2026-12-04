@@ -267,7 +267,7 @@ def feed_now(count, mode, actor="", intent=None, scope=None):
         raise Conflict("The account or feeder changed. Nothing was sent.", reason="Settings changed")
     if can_control(mode) and cooldown_left():
         # Checked again, atomically, when the draft is claimed.
-        raise Conflict("Wait two minutes between feeder changes.", reason="Too soon")
+        raise Conflict("Wait two minutes between feeds.", reason="Too soon")
     draft = prepare_feed(count, mode, actor, pk=key)
     return confirm(draft.pk, mode, actor)
 
@@ -353,12 +353,13 @@ def _claim(draft_id):
                 raise Conflict("This confirmation expired. Start again.", reason="Expired")
             gate, _ = DeviceGate.objects.get_or_create(device_id=draft.device_id)
             previous = gate.last_attempt
+            # The two-minute cooldown is for feeds only; schedule saves neither start nor wait for it.
             # Compare-and-set in one statement: two screens (Today and voice) can't both pass.
-            if not DeviceGate.objects.filter(
+            if draft.kind == "feed" and not DeviceGate.objects.filter(
                 Q(last_attempt__isnull=True) | Q(last_attempt__lte=now - timedelta(seconds=COOLDOWN)),
                 device_id=draft.device_id,
             ).update(last_attempt=now):
-                raise Conflict("Wait two minutes between feeder changes. Check the last result before trying again.",
+                raise Conflict("Wait two minutes between feeds. Check the last result before trying again.",
                                reason="Too soon")
             if ActionDraft.objects.filter(pk=draft.pk, state="draft").update(
                 state="checking", attempted_at=now,
@@ -375,8 +376,11 @@ def _release(draft):
     """Give the cooldown back after a refusal that is guaranteed to have sent nothing.
 
     Only while the gate still holds this claim's timestamp: a later claim is never undone.
-    Accepted, uncertain and anything past the send stage keep the cooldown.
+    Accepted, uncertain and anything past the send stage keep the cooldown. Schedule
+    saves never took it, so there is nothing to give back.
     """
+    if draft.kind != "feed":
+        return
     DeviceGate.objects.filter(device_id=draft.device_id, last_attempt=draft.claimed_at).update(
         last_attempt=draft.previous_attempt)
 
@@ -444,19 +448,21 @@ def confirm(draft_id, mode, actor=""):
         _refresh_after_action()
         return {"state": "uncertain", "message": message, "sent": None}
     except cloud.CloudError:
-        record = ActionDraft.objects.get(pk=draft.pk)
-        uncertain = record.state == "sending"
-        if not uncertain:
+        # Not sent only if this call itself moves the draft from "checking" to "rejected".
+        # Anything else (sending, or already marked uncertain) may have reached PETKIT.
+        if ActionDraft.objects.filter(pk=draft.pk, state="checking").update(
+            state="rejected", message="PETKIT preflight failed. No command was sent.",
+        ) == 1:
             _release(draft)
-        message = ("Outcome unknown. Check the feeder and PETKIT history before feeding again."
-                   if uncertain else "PETKIT preflight failed. No command was sent.")
-        ActionDraft.objects.filter(pk=draft.pk).update(
-            state="uncertain" if uncertain else "rejected", message=message,
-        )
-        log.warning("PETKIT %s %s", draft.kind, "outcome unknown" if uncertain else "preflight failed")
+            log.warning("PETKIT %s preflight failed", draft.kind)
+            _refresh_after_action()
+            return {"state": "rejected", "message": "PETKIT preflight failed. No command was sent.", "sent": False}
+        message = "Outcome unknown. Check the feeder and PETKIT history before feeding again."
+        ActionDraft.objects.filter(pk=draft.pk, state__in=("sending", "uncertain")).update(
+            state="uncertain", message=message)
+        log.warning("PETKIT %s outcome unknown", draft.kind)
         _refresh_after_action()
-        return {"state": "uncertain" if uncertain else "rejected", "message": message,
-                "sent": None if uncertain else False}
+        return {"state": "uncertain", "message": message, "sent": None}
     message = ("PETKIT accepted the feed request. Dispensing is not yet confirmed. Check the feeder or history."
                if draft.kind == "feed" else
                "PETKIT accepted the schedule change. Reload after the next sync to verify it.")

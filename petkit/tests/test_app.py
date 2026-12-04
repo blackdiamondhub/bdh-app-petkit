@@ -946,6 +946,48 @@ class FeedHoldTests(TransactionTestCase):
         service._release(draft)
         self.assertEqual(DeviceGate.objects.get().last_attempt, newer)
 
+    def test_a_cloud_error_on_an_already_uncertain_request_keeps_the_cooldown(self):
+        async def marked_uncertain_then_failed(_client):
+            # Something else marked this claim uncertain while the preflight was still running.
+            await asyncio.to_thread(lambda: (close_old_connections(), ActionDraft.objects.filter(
+                state="checking").update(state="uncertain"), close_old_connections()))
+            raise cloud.CloudError("late failure")
+
+        with patch.object(cloud, "read", side_effect=marked_uncertain_then_failed):
+            body = self.post(2).json()
+        self.assertEqual((body["state"], body["sent"]), ("uncertain", None))
+        self.assertEqual(ActionDraft.objects.get().state, "uncertain")
+        self.assertGreater(service.cooldown_left(), 100)
+        self.sent.assert_not_awaited()
+
+    def test_the_cooldown_is_for_feeds_only(self):
+        change = {"operation": "add", "day": 1, "time": "18:00", "name": "Dinner", "portions": 1}
+
+        def save_schedule():
+            cache()
+            draft = service.prepare_plan(change, entry()["public"]["plan_revision"], ADMIN)
+            return service.confirm(draft.pk, ADMIN)
+
+        with patch.object(cloud, "save_plan", new=AsyncMock()) as saved:
+            self.assertEqual(save_schedule()["state"], "accepted")
+            # A schedule save neither starts the cooldown nor blocks a feed.
+            self.assertEqual(self.state()["cooldown_seconds"], 0)
+            self.assertEqual(self.post(2).status_code, 200)
+            # A feed's cooldown doesn't block a schedule save...
+            self.assertGreater(self.state()["cooldown_seconds"], 100)
+            self.assertEqual(save_schedule()["state"], "accepted")
+            self.assertEqual(saved.await_count, 2)
+        # ...but still blocks a second feed for two minutes.
+        cache()
+        again = self.post(2)
+        self.assertEqual((again.status_code, again.json()["reason"]), (409, "Too soon"))
+        self.sent.assert_awaited_once()
+        draft = service.prepare_plan(change, entry()["public"]["plan_revision"], ADMIN)
+        self.assertEqual(self.client.get(reverse("petkit_confirmation", args=[draft.pk])).status_code, 403)
+        with patch.object(views, "is_admin", return_value=True):
+            page = self.client.get(reverse("petkit_confirmation", args=[draft.pk])).content.decode()
+        self.assertIn('data-cooldown="0"', page)
+
     def test_every_reply_says_whether_anything_was_sent(self):
         ok = self.post(1).json()
         self.assertEqual((ok["app"], ok["sent"], ok["state"]), ("petkit", True, "accepted"))

@@ -177,7 +177,7 @@ def confirmation(request, draft_id):
         "portions": portions, "cups": service.domain.cups_label(portions, draft.model),
         "model": device["model"] if device else "",
         "food_warning": None if device is None or food is False else ("Food low" if food else "Food level unknown"),
-        "cooldown": service.cooldown_left(draft.device_id),
+        "cooldown": service.cooldown_left(draft.device_id) if draft.kind == "feed" else 0,
     })
 
 
