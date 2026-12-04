@@ -623,9 +623,13 @@ class PageGuardTests(SimpleTestCase):
 
     def test_night_runs_from_six_pm_to_six_am_in_the_hub_zone(self):
         zone = ZoneInfo("America/Los_Angeles")
-        for hour, night in ((5, True), (6, False), (12, False), (17, False), (18, True), (23, True), (0, True)):
-            with self.subTest(hour=hour):
-                self.assertIs(views.is_night(datetime(2026, 12, 4, hour, 30, tzinfo=zone)), night)
+        with patch.object(views.location, "location", return_value={"time_zone": "America/Los_Angeles"}), \
+                patch.object(views.location, "tzinfo", return_value=zone):
+            for hour, night in ((5, True), (6, False), (12, False), (17, False), (18, True), (23, True), (0, True)):
+                with self.subTest(hour=hour):
+                    self.assertIs(views.is_night(datetime(2026, 12, 4, hour, 30, tzinfo=zone)), night)
+            # A moment given in another zone is judged in the hub's zone: 02:30 UTC is 18:30 here.
+            self.assertIs(views.is_night(datetime(2026, 12, 5, 2, 30, tzinfo=ZoneInfo("UTC"))), True)
         with patch.object(views.location, "location", side_effect=RuntimeError("no broker")):
             self.assertIn(views.is_night(), (True, False))
 
