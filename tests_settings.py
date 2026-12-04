@@ -12,6 +12,8 @@ MIDDLEWARE = ["django.contrib.sessions.middleware.SessionMiddleware", "django.mi
 SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
 TIME_ZONE = "America/Los_Angeles"
 STATIC_URL = "/static/"
+# bdh/hold.js and hold.css, as the runtime serves them.
+STATICFILES_DIRS = [Path(bdh_sdk.__file__).parent / "runtime" / "static"]
 TEMPLATES = [{
     "BACKEND": "django.template.backends.django.DjangoTemplates",
     "APP_DIRS": True,

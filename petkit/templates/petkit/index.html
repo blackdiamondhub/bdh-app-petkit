@@ -1,101 +1,75 @@
 {% extends "base.html" %}
 {% load static %}
 {% block title %}Petkit{% endblock %}
-{% block body_class %}petkit-page{% endblock %}
+{% block body_class %}petkit-page{% if night %} theme-night{% endif %}{% endblock %}
 {% block extra_head %}
-<script>
-  (() => {
-    const param = new URLSearchParams(window.location.search).get("clawpilotTheme");
-    const theme = param || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-    document.documentElement.setAttribute("data-theme", theme);
-  })();
-</script>
 <link rel="stylesheet" href="{% static 'petkit/app.css' %}">
 {% endblock %}
 {% block content %}
-<main class="petkit" id="petkit-app" data-state-url="{% url 'petkit_state' %}"
-      data-prepare-url="{% url 'petkit_prepare' %}" data-plan-url="{% url 'petkit_prepare_plan' %}">
+<main class="pk" id="petkit-app" data-state-url="{% url 'petkit_state' %}"
+      data-feed-url="{% url 'petkit_feed' %}" data-plan-url="{% url 'petkit_prepare_plan' %}">
   <h1 class="visually-hidden">Petkit</h1>
-  <div class="topline"><span class="subtle" id="sync-label" role="status">Loading PETKIT status...</span>
-    <button class="text-button" id="refresh" type="button">Refresh</button></div>
-  <div class="notice" id="notice" role="alert" hidden></div>
-  <div class="notice" id="result" role="status" hidden></div>
-  <nav class="tabs" aria-label="Feeder views" role="tablist">
-    <button type="button" class="tab" id="tab-today" role="tab" aria-selected="true" aria-controls="today" data-tab="today">Today</button>
-    <button type="button" class="tab" id="tab-schedule" role="tab" aria-selected="false" aria-controls="schedule" data-tab="schedule" tabindex="-1">Schedule</button>
-    <button type="button" class="tab" id="tab-history" role="tab" aria-selected="false" aria-controls="history" data-tab="history" tabindex="-1">History</button>
+  <div class="pk-top"><span class="pk-muted" id="sync-label" role="status">Loading</span>
+    <button class="pk-text-button" id="refresh" type="button">Refresh</button></div>
+  <div class="pk-notice" id="notice" role="alert" hidden></div>
+  <div class="pk-notice" id="result" role="status" hidden></div>
+  <nav class="pk-tabs" aria-label="Feeder views" role="tablist">
+    <button type="button" class="pk-tab" id="tab-today" role="tab" aria-selected="true" aria-controls="today" data-tab="today">Today</button>
+    <button type="button" class="pk-tab" id="tab-schedule" role="tab" aria-selected="false" aria-controls="schedule" data-tab="schedule" tabindex="-1">Schedule</button>
+    <button type="button" class="pk-tab" id="tab-history" role="tab" aria-selected="false" aria-controls="history" data-tab="history" tabindex="-1">History</button>
   </nav>
   <section id="today" role="tabpanel" aria-labelledby="tab-today">
-    <div class="intro"><h2>A little care, right on time.</h2><p>Your feeder's routine, all in one place.</p></div>
-    <div class="overview">
-      <article class="card">
-        <div class="row"><div><h2 id="device-name">Your feeder</h2><p class="subtle" id="device-model">Model detected after sign-in</p></div><span class="badge" id="online">Unknown</span></div>
-        <div class="devicebody">
-          <svg class="illustration" viewBox="0 0 220 230" role="img" aria-label="Automatic pet feeder illustration">
-            <ellipse cx="113" cy="206" rx="91" ry="12" fill="var(--cp-surface-soft)"/>
-            <path d="M56 35 Q56 18 76 18 H141 Q161 18 161 35 V152 Q161 174 140 174 H77 Q56 174 56 152Z" fill="var(--cp-bg-elevated)" stroke="var(--cp-border)" stroke-width="2"/>
-            <path d="M57 55 H160 V99 H57Z" fill="var(--cp-surface-soft)" stroke="var(--cp-border)"/>
-            <path d="M69 68 H149 M69 80 H149" stroke="var(--cp-border)" stroke-width="4" stroke-linecap="round"/>
-            <circle cx="109" cy="127" r="13" fill="var(--cp-surface)" stroke="var(--cp-border)" stroke-width="2"/>
-            <circle cx="109" cy="127" r="4" fill="var(--cp-accent)"/>
-            <path d="M95 158 H123 V181 H95Z" fill="var(--cp-text-soft)"/>
-            <path d="M65 177 Q105 168 163 177 L179 199 Q118 215 54 199Z" fill="var(--cp-surface)" stroke="var(--cp-border)" stroke-width="2"/>
-            <ellipse cx="116" cy="188" rx="43" ry="9" fill="var(--cp-surface-soft)" stroke="var(--cp-border)"/>
-          </svg>
-          <div><p class="eyebrow">FOOD SUPPLY</p><p class="hero-value" id="food-status">Unknown</p>
-            <p class="subtle">A hopper sensor, not a bowl scale.</p><p class="subtle" id="feeding-state"></p></div>
+    <div class="pk-overview">
+      <article class="pk-card">
+        <div class="pk-head">
+          <div><h2 id="device-name">Feeder</h2><p class="pk-muted" id="device-sub" hidden></p></div>
+          <span class="pk-pill" id="online" data-online="unknown"><i aria-hidden="true"></i><span id="online-text">Unknown</span></span>
         </div>
-        <button type="button" class="button wide" id="feed-now" disabled>Feed now</button>
-        <p class="subtle permission" id="permission">Checking access...</p>
-        <div class="device-stats"><div><small>Desiccant</small><strong id="desiccant">Unknown</strong></div>
-          <div><small>Portions</small><strong>Not measured grams</strong></div><div><small>PETKIT account</small><strong id="account">Checking...</strong></div></div>
+        <div class="pk-facts">
+          <div>Food<b id="food-status">Unknown</b></div>
+          <div>Desiccant<b id="desiccant">Unknown</b></div>
+          <div id="today-fact" hidden>Today<b id="today-meals"></b></div>
+        </div>
+        <section class="pk-feed" aria-labelledby="feed-heading">
+          <div class="pk-feed-head"><h3 id="feed-heading">Feed now</h3><span class="pk-muted" id="portion-cups"></span></div>
+          <div class="pk-chips" id="chips" role="radiogroup" aria-labelledby="feed-heading">
+            {% for count in "12345" %}<button type="button" class="pk-chip" role="radio" aria-checked="false" tabindex="-1" data-portions="{{ count }}" disabled><b>{{ count }}</b><small></small></button>{% endfor %}
+          </div>
+          <button type="button" id="feed-hold" class="bdh-hold" data-bdh-hold data-hold-pending="Sending" disabled><span class="lbl">Loading</span></button>
+        </section>
       </article>
-      <div class="stack">
-        <article class="card nextmeal"><p class="eyebrow">NEXT SCHEDULED MEAL</p><p class="meal-time" id="next-time">--:--</p>
-          <h3 id="next-name">Waiting for the cloud schedule</h3><p class="subtle" id="next-detail"></p>
-          <p class="subtle" id="timezone"></p></article>
-        <article class="card"><h3>Good to know</h3><p class="note">PETKIT keeps the schedule on your feeder. The hub does not run competing meal timers or pause meals when you leave.</p>
-          <p class="note">A feed request is not a dispensing confirmation. Solo cannot tell whether your pet ate the food.</p></article>
+      <div class="pk-stack">
+        <article class="pk-card pk-next"><p class="pk-eyebrow">Next meal</p><p class="pk-meal-time" id="next-time">--:--</p>
+          <h3 id="next-name"></h3><p class="pk-muted" id="next-detail"></p></article>
       </div>
     </div>
   </section>
   <section id="schedule" role="tabpanel" aria-labelledby="tab-schedule" hidden>
-    <div class="intro"><h2>Small meals. A steady routine.</h2><p>Times follow the feeder's timezone.</p></div>
-    <div class="card">
-      <div class="row schedule-toolbar"><label>Day <select id="schedule-day" aria-label="Schedule weekday">
+    <div class="pk-card">
+      <div class="pk-row pk-toolbar"><label>Day <select id="schedule-day" aria-label="Schedule weekday">
         <option value="1">Sunday</option><option value="2">Monday</option><option value="3">Tuesday</option>
         <option value="4">Wednesday</option><option value="5">Thursday</option><option value="6">Friday</option><option value="7">Saturday</option>
-      </select></label><div class="actions"><button type="button" class="button secondary" id="pause-day" disabled>Pause day</button>
-        <button type="button" class="button" id="add-meal" disabled>Add meal</button></div></div>
-      <p class="subtle" id="schedule-note">Waiting for the PETKIT schedule...</p>
+      </select></label><div class="pk-actions"><button type="button" class="pk-button pk-secondary" id="pause-day" disabled>Pause day</button>
+        <button type="button" class="pk-button" id="add-meal" disabled>Add meal</button></div></div>
+      <p class="pk-muted" id="schedule-note"></p>
       <div id="meal-list"></div>
-      <p class="note">Schedule edits require admin access. A fresh cloud plan is checked before every save. Avoid simultaneous editing in the PETKIT app: the cloud has no atomic conflict protection.</p>
     </div>
   </section>
   <section id="history" role="tabpanel" aria-labelledby="tab-history" hidden>
-    <div class="intro"><h2>The feeding diary.</h2><p>Cloud records show reported dispensing, never proof of eating.</p></div>
-    <article class="card"><h3>Recent PETKIT records</h3><div id="record-list"></div></article>
-    <article class="card request-card"><h3>Hub requests</h3><p class="subtle">Accepted does not mean dispensed. Uncertain requests are never retried automatically.</p><div id="request-list"></div></article>
+    <article class="pk-card"><h3>PETKIT records</h3><div id="record-list"></div></article>
+    <article class="pk-card pk-requests"><h3>Hub requests</h3><div id="request-list"></div></article>
   </section>
-  <footer class="subtle">PETKIT cloud &middot; Syncs about every two minutes &middot; Beta</footer>
-  <dialog id="feed-dialog" aria-labelledby="feed-title">
-    <form id="feed-form"><h2 id="feed-title">A little extra?</h2><p class="note">Choose 1 to 5 portions. The actual weight depends on the kibble.</p>
-      <label class="field">Portions<select id="feed-portions" aria-label="Portions"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select></label>
-      <div class="actions"><button class="button secondary" type="button" data-close>Cancel</button><button class="button" type="submit">Review feeding</button></div>
-    </form>
-  </dialog>
   <dialog id="meal-dialog" aria-labelledby="meal-title">
-    <form id="meal-form"><h2 id="meal-title">Add a meal</h2><p class="subtle" id="meal-day-label"></p>
-      <label class="field">Name<input id="meal-name" maxlength="32" required value="Meal"></label>
-      <label class="field">Time<input id="meal-clock" type="time" required value="08:00"></label>
-      <label class="field">Portions<select id="meal-portions" aria-label="Meal portions"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select></label>
-      <div class="actions"><button class="button secondary" type="button" data-close>Cancel</button><button class="button" type="submit">Review change</button></div>
+    <form id="meal-form"><h2 id="meal-title">Add a meal</h2><p class="pk-muted" id="meal-day-label"></p>
+      <label class="pk-field">Name<input id="meal-name" maxlength="32" required value="Meal"></label>
+      <label class="pk-field">Time<input id="meal-clock" type="time" required value="08:00"></label>
+      <label class="pk-field">Portions<select id="meal-portions" aria-label="Meal portions"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select></label>
+      <div class="pk-actions"><button class="pk-button pk-secondary" type="button" data-close>Cancel</button><button class="pk-button" type="submit">Review change</button></div>
     </form>
   </dialog>
   <dialog id="review-dialog" aria-labelledby="review-title">
-    <h2 id="review-title">Confirm on this screen</h2><p id="review-summary"></p>
-    <p class="note">This confirmation expires in three minutes and can be used once. Check any recent or uncertain feeding before sending another.</p>
-    <div class="actions"><button class="button secondary" type="button" data-close>Cancel</button><button class="button" id="send-confirm" type="button">Confirm</button></div>
+    <h2 id="review-title">Save this change?</h2><p id="review-summary"></p>
+    <div class="pk-actions"><button class="pk-button pk-secondary" type="button" data-close>Cancel</button><button class="pk-button" id="send-confirm" type="button">Save</button></div>
   </dialog>
   <form hidden>{% csrf_token %}</form>
 </main>

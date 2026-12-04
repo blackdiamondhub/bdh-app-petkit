@@ -3,6 +3,8 @@ from bdh_sdk.tools import Tool, ToolError, ToolResult, validate_args
 
 from . import service, worker
 
+NUMBERS = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five"}
+
 
 def tools(mode=None):
     return [
@@ -16,11 +18,11 @@ def tools(mode=None):
              "Read recent cloud feeding records and unconfirmed hub requests. Never infer eating.",
              modes=ALL_MODES, readonly=True),
         Tool("prepare_feed", "Prepare feeding confirmation",
-             "Prepare 1 to 5 portions for the selected Fresh Element Solo. Does NOT dispense. "
-             "Show the confirmation on screen and ask the user to tap Confirm. "
+             "Prepare 1 to 5 portions for the Fresh Element Solo. Does NOT dispense: it shows a Feed "
+             "button the user holds for three seconds. Omit portions if no amount is said (uses the last). "
              "Never say the pet was fed or retry an uncertain request.",
              params={"properties": {"portions": {"type": "integer", "minimum": 1, "maximum": 5}},
-                     "required": ["portions"]},
+                     "required": []},
              modes=ALL_MODES if service.can_control("guest") else ADMIN_ONLY),
     ]
 
@@ -32,9 +34,12 @@ def run_tool(tool_id, args, mode=None):
     args = validate_args(tool.params, args)
     try:
         if tool_id == "prepare_feed":
-            draft = service.prepare_feed(args["portions"], mode)
+            count = args.get("portions") or service.feed_state()["last_portions"]
+            draft = service.prepare_feed(count, mode)
+            amount = f'{NUMBERS.get(count, count)} portion{"s" if count != 1 else ""}'
             return ToolResult(
-                answer="A feeding draft is ready, not sent. Ask the user to tap Confirm on the screen. "
+                answer=f"Nothing is sent yet. Say: I've put {amount} on the screen. "
+                       "Hold the Feed button for three seconds to send it. "
                        "If no screen can show it, no feeding will happen.",
                 show=f"/confirm/{draft.pk}/",
             )
