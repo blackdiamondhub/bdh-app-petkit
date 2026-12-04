@@ -39,7 +39,7 @@ def plan():
 def feeder(model="d4", **state):
     return Feeder(
         id=123, name="Kitchen feeder", firmware="1", hardware=1, sn="private-serial",
-        secret="private-device-secret", locale="America/Vancouver",
+        secret="private-device-secret", locale="America/Los_Angeles",
         state={"pim": 1, "overall": 0, "food": 1, "feeding": 0, "desiccantLeftDays": 24, **state},
         device_nfo=Device(createdAt=0, deviceId=123, deviceName="Kitchen feeder",
                           deviceType=model, groupId=1, type=4, typeCode=0, uniqueId="private-unique"),
@@ -103,26 +103,26 @@ class DomainTests(SimpleTestCase):
 
     def test_zone_label_uses_letters_only_when_the_zone_has_them(self):
         winter = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo("UTC"))
-        cases = {ZoneInfo("America/Vancouver"): "PST (UTC-8)", ZoneInfo("Asia/Tokyo"): "JST (UTC+9)",
+        cases = {ZoneInfo("America/Los_Angeles"): "PST (UTC-8)", ZoneInfo("Asia/Tokyo"): "JST (UTC+9)",
                  ZoneInfo("Asia/Kolkata"): "IST (UTC+5:30)", ZoneInfo("America/Sao_Paulo"): "UTC-3",
                  ZoneInfo("UTC"): "UTC", domain.timezone(timedelta(hours=9)): "UTC+9"}
         for zone, label in cases.items():
             with self.subTest(zone=str(zone)):
                 self.assertEqual(domain.zone_label(zone, winter), label)
-        self.assertEqual(entry()["public"]["zone"], {"name": "America/Vancouver"})
+        self.assertEqual(entry()["public"]["zone"], {"name": "America/Los_Angeles"})
         self.assertEqual(domain.zone_from({"offset_minutes": 540}).utcoffset(None), timedelta(hours=9))
         self.assertEqual(domain.zone_from({"name": "Not/AZone"}), ZoneInfo(domain.settings.TIME_ZONE))
 
     def test_today_and_next_meal_are_the_feeders_day_not_the_hubs(self):
-        # 20:00 UTC on Friday 4 Dec: Friday noon in Vancouver, already Saturday 05:00 in Tokyo.
+        # 20:00 UTC on Friday 4 Dec: Friday noon in Los Angeles, already Saturday 05:00 in Tokyo.
         moment = datetime(2026, 12, 4, 20, tzinfo=ZoneInfo("UTC"))
         device = entry()["public"]
         tokyo = domain.live({**device, "zone": {"name": "Asia/Tokyo"}}, moment)
-        vancouver = domain.live(device, moment)
+        local = domain.live(device, moment)
         self.assertEqual((tokyo["next_meal"]["date"], tokyo["next_meal"]["is_today"]), ("2026-12-05", True))
-        self.assertEqual((vancouver["next_meal"]["date"], vancouver["next_meal"]["is_today"]), ("2026-12-05", False))
+        self.assertEqual((local["next_meal"]["date"], local["next_meal"]["is_today"]), ("2026-12-05", False))
         self.assertEqual(tokyo["zone_label"], "JST (UTC+9)")
-        self.assertEqual(vancouver["zone_label"], "PST (UTC-8)")
+        self.assertEqual(local["zone_label"], "PST (UTC-8)")
 
     def test_low_food_still_feeds_and_is_reported_low(self):
         device = entry(food=0)["public"]
@@ -155,7 +155,7 @@ class DomainTests(SimpleTestCase):
             {"date": "20261130", "source": "Schedule", "outcome": "Unconfirmed"},
             {"date": "20261129", "source": "Schedule", "outcome": "Dispensed (cloud report)"},
         ]
-        monday = datetime(2026, 11, 30, 12, tzinfo=ZoneInfo("America/Vancouver"))
+        monday = datetime(2026, 11, 30, 12, tzinfo=ZoneInfo("America/Los_Angeles"))
         self.assertEqual(domain.meals_today(rows, history, monday), {"done": 1, "planned": 2})
         self.assertIsNone(domain.meals_today([{"day": 2, "paused": True}], history, monday))
 
@@ -171,18 +171,18 @@ class DomainTests(SimpleTestCase):
 
     def test_next_meal_uses_sunday_week_number_and_feeder_timezone(self):
         rows = domain.schedule_rows(plan(), "d4")
-        now = datetime(2026, 11, 28, 23, 55, tzinfo=ZoneInfo("America/Vancouver"))
+        now = datetime(2026, 11, 28, 23, 55, tzinfo=ZoneInfo("America/Los_Angeles"))
         meal = domain.next_meal(rows, now)
         self.assertEqual((meal["day"], meal["date"], meal["time"]), (1, "2026-11-29", "08:00"))
 
     def test_paused_days_are_not_upcoming(self):
         days = plan()
         days[0]["suspended"] = 1
-        now = datetime(2026, 11, 29, 6, tzinfo=ZoneInfo("America/Vancouver"))
+        now = datetime(2026, 11, 29, 6, tzinfo=ZoneInfo("America/Los_Angeles"))
         self.assertEqual(domain.next_meal(domain.schedule_rows(days, "d4"), now)["day"], 2)
 
     def test_calendar_schedule_survives_dst_weekend(self):
-        now = datetime(2026, 10, 31, 23, 55, tzinfo=ZoneInfo("America/Vancouver"))
+        now = datetime(2026, 10, 31, 23, 55, tzinfo=ZoneInfo("America/Los_Angeles"))
         meal = domain.next_meal(domain.schedule_rows(plan(), "d4"), now)
         self.assertEqual((meal["date"], meal["time"]), ("2026-11-01", "08:00"))
 
