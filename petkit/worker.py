@@ -50,8 +50,7 @@ def tick():
         # Keep the worker alive without emitting upstream exception text/secrets.
         log.error("PETKIT worker failed (%s)", type(exc).__name__)
         try:
-            saved = service.state.get("snapshot", {})
-            service.state.set("snapshot", {**saved, "error": "PETKIT sync failed. Controls are unavailable."})
+            service.record_failure("PETKIT sync failed unexpectedly. It will retry in two minutes.")
         except Exception as cache_exc:  # noqa: BLE001
             log.error("PETKIT could not publish the sync error (%s)", type(cache_exc).__name__)
     finally:

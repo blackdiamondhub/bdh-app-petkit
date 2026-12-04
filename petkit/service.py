@@ -53,14 +53,52 @@ def _saved():
 
 
 def device_choices():
+    from . import worker
+    # The hub's hook timeout is 5.5 s, including the wake. Right after the
+    # account is saved this lets the list show whether sign-in worked.
+    worker.refresh(3.5)
     saved = _saved()
-    choices = [("", "Select a discovered feeder")]
+    devices = saved.get("devices", [])
+    choices = [("", _choices_label(saved, devices))]
     choices.extend((item["public"]["id"], f'{item["public"]["name"]} - {item["public"]["model"]}')
-                   for item in saved.get("devices", []))
+                   for item in devices)
     selected = selected_id()
     if selected and selected not in {value for value, _ in choices}:
         choices.append((selected, "Previously selected feeder (not currently discovered)"))
     return choices
+
+
+def _choices_label(saved, devices):
+    account = account_state(saved)
+    if account == "not_configured":
+        return "Not signed in: enter the PETKIT email and password, then Save"
+    if account == "checking":
+        return "Signing in to PETKIT... reopen this page in a minute"
+    if account == "signed_out":
+        return f'Not signed in: {saved.get("error") or "PETKIT sign-in failed."}'
+    if not devices:
+        return "Signed in, but this account has no feeders"
+    return "Signed in. Select a feeder"
+
+
+def account_state(saved=None):
+    """``not_configured``, ``checking``, ``signed_out`` or ``signed_in``."""
+    if not all(cloud.credentials()[:2]):
+        return "not_configured"
+    saved = _saved() if saved is None else saved
+    if "signed_in" not in saved:
+        # Snapshots from before sign-in was tracked only stored a success.
+        return "signed_in" if saved.get("updated_at") is not None else (
+            "signed_out" if saved.get("error") else "checking")
+    return "signed_in" if saved["signed_in"] else "signed_out"
+
+
+def record_failure(message, current=None):
+    """Keep the last good devices, but show ``message`` for these credentials."""
+    current = cloud.credentials() if current is None else current
+    state.set("snapshot", {**_saved(), "binding": binding(current), "error": message,
+                           "signed_in": cloud.bridge.signed_in(current),
+                           "attempted_at": timezone.now().timestamp()})
 
 
 def poll():
@@ -69,17 +107,15 @@ def poll():
     if not all(current[:2]):
         state.set("snapshot", {"binding": key, "error": "Connect your PETKIT account in hub admin settings."})
         return
-    previous = _saved()
     try:
         devices = cloud.bridge.call(cloud.read, current)
     except cloud.CloudError as exc:
         log.warning("PETKIT sync unavailable (%s)", type(exc).__name__)
-        state.set("snapshot", {**previous, "binding": key, "error": str(exc),
-                               "attempted_at": timezone.now().timestamp()})
+        record_failure(str(exc), current)
         return
     state.set("snapshot", {
         "binding": key, "devices": devices, "updated_at": timezone.now().timestamp(),
-        "attempted_at": timezone.now().timestamp(), "error": "",
+        "attempted_at": timezone.now().timestamp(), "error": "", "signed_in": True,
     })
 
 
@@ -103,15 +139,15 @@ def snapshot():
     if not all(current[:2]):
         error = "Connect your PETKIT account in hub admin settings."
     elif not saved:
-        error = "Waiting for PETKIT discovery. Account setup and feeder selection are in hub admin settings."
+        error = "Signing in to PETKIT. Account setup and feeder selection are in hub admin settings."
     elif not selected:
-        error = "Choose a discovered feeder in hub admin settings."
+        error = error or "Choose a discovered feeder in hub admin settings."
     elif not device:
         error = error or "The selected feeder was not returned by PETKIT. Check its sharing permissions."
     elif stale:
         error = error or "This status is out of date. Controls are unavailable until PETKIT syncs."
     return {
-        "configured": bool(all(current[:2])), "device": device,
+        "configured": bool(all(current[:2])), "account": account_state(saved), "device": device,
         "updated_at": updated, "stale": stale, "error": error,
     }
 

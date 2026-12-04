@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import inspect
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +16,7 @@ from django.db import close_old_connections
 from django.test import Client, SimpleTestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
-from pypetkitapi.client import PrepReq
+from pypetkitapi.client import PetKitClient, PrepReq
 from pypetkitapi.containers import Device
 from pypetkitapi.exceptions import PypetkitError
 from pypetkitapi.feeder_container import Feeder, FeederRecord, FeedPlan
@@ -226,6 +227,36 @@ class CloudTests(SimpleTestCase):
         self.assertFalse(worker.should_start(["manage.py", "migrate"]))
         self.assertFalse(worker.should_start(["python", "-c", "anything"]))
         self.assertTrue(worker.should_start(["/site-packages/bdh_sdk/runtime/__main__.py"]))
+
+    def test_overrides_accept_every_call_the_pinned_library_makes(self):
+        # pypetkitapi calls these hooks itself; a signature drift is a TypeError
+        # on every sync that no mocked-client test sees.
+        for ours, upstream in ((cloud.StrictClient, PetKitClient), (cloud.SingleAttemptRequest, PrepReq),
+                               (cloud.LocalFeederRecord, FeederRecord)):
+            for name in vars(ours):
+                if name.startswith("__") or not callable(getattr(upstream, name, None)):
+                    continue
+                with self.subTest(f"{ours.__name__}.{name}"):
+                    args, kwargs = [], {}
+                    for param in inspect.signature(getattr(upstream, name)).parameters.values():
+                        if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD):
+                            args.append(None)
+                        elif param.kind == param.KEYWORD_ONLY:
+                            kwargs[param.name] = None
+                    inspect.signature(getattr(ours, name)).bind(*args, **kwargs)
+
+    def test_upstream_refresh_drives_our_feeder_tasks(self):
+        async def run():
+            client = cloud.StrictClient("fixture", "fixture", region="US", timezone="UTC")
+            client.account_data = [SimpleNamespace(device_list=[feeder().device_nfo])]
+            fetched = []
+
+            async def fetch(device, data_class):
+                fetched.append(data_class)
+            with patch.object(client, "_fetch_device_data", side_effect=fetch):
+                await client.get_devices_data()
+            return fetched
+        self.assertCountEqual(asyncio.run(run()), [Feeder, cloud.LocalFeederRecord, FeedPlan])
 
 
 class AppTests(TransactionTestCase):
@@ -448,6 +479,38 @@ class AppTests(TransactionTestCase):
         self.assertIn(("123", "Kitchen feeder - D4"), service.device_choices())
         self.broker.settings[("petkit", "device_id")] = "999"
         self.assertTrue(any(value == "999" for value, _ in service.device_choices()))
+
+    def test_sign_in_result_is_shown_in_settings_and_on_the_page(self):
+        def account():
+            label = service.device_choices()[0][1]
+            body = self.client.get(reverse("petkit_state")).json()
+            return label, body["account"], body["error"]
+
+        self.assertEqual(account()[:2], ("Signed in. Select a feeder", "signed_in"))
+        with patch.object(cloud.bridge, "call",
+                          side_effect=cloud.AuthenticationError("PETKIT sign-in failed. Check the account.")):
+            service.poll()
+        label, state, error = account()
+        self.assertEqual(state, "signed_out")
+        self.assertTrue(label.startswith("Not signed in: PETKIT sign-in failed"), label)
+        self.assertIn("sign-in failed", error)
+        # An unexpected crash with nothing cached must still say what happened,
+        # even with no feeder selected yet.
+        service.state.set("snapshot", {})
+        self.broker.settings[("petkit", "device_id")] = ""
+        with patch.object(service, "poll", side_effect=TypeError("boom")), \
+                self.assertLogs("petkit.worker", level="ERROR"):
+            worker.tick()
+        self.assertIn("failed unexpectedly", account()[2])
+        self.broker.secrets[("petkit", "password")] = ""
+        self.assertEqual(account()[:2], (
+            "Not signed in: enter the PETKIT email and password, then Save", "not_configured"))
+
+    def test_email_is_a_visible_setting_that_falls_back_to_the_old_secret(self):
+        self.assertEqual(next(s for s in spec.settings if s.key == "email").type, "str")
+        self.assertEqual(cloud.credentials()[0], "fixture@example.invalid")
+        self.broker.settings[("petkit", "email")] = " plain@example.invalid "
+        self.assertEqual(cloud.credentials()[0], "plain@example.invalid")
 
     def test_schedule_requires_admin_and_conflict_check_preserves_mobile_edit(self):
         change = {"operation": "add", "day": 1, "time": "18:00", "name": "Dinner", "portions": 1}
