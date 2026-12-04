@@ -13,15 +13,16 @@ spec = PluginSpec(
     tools="petkit.assistant.tools",
     run_tool="petkit.assistant.run_tool",
     settings=(
-        Setting("email", "PETKIT email", type=SECRET,
+        Setting("email", "PETKIT email", type=STR, default="",
                 help="Use a separate PETKIT account with family-shared access to your feeder."),
-        Setting("password", "PETKIT password", type=SECRET),
+        Setting("password", "PETKIT password", type=SECRET,
+                help="After saving, the Feeder list shows whether sign-in worked."),
         Setting("region", "Account country code", type=STR, default="US",
                 help="Two-letter country code used by your PETKIT account, e.g. US or CA."),
         Setting("device_id", "Feeder", type=CHOICE, default="",
                 choices_from="petkit.service.device_choices",
-                help="Save the account first. Discovery refreshes every two minutes. "
-                     "Models are detected automatically; then select the feeder."),
+                help="Shows the PETKIT sign-in status, then the feeders on the account. "
+                     "Save the account first; models are detected automatically."),
         Setting("guest_control", "Allow guest feeding", type=BOOL, default=False,
                 help="UI and voice both require a screen confirmation. "
                      "Schedule changes always require admin access."),

@@ -119,6 +119,10 @@
       device.food_low === true ? "Running low" : device.food_low === false ? "Sensor clear" : "Unknown";
     $("feeding-state").textContent = device && device.feeding === true ? "Feeder reports dispensing in progress." : "";
     $("desiccant").textContent = device && device.desiccant_days !== null ? `${device.desiccant_days} days left` : "Unknown";
+    $("account").textContent = {
+      signed_in: "Signed in", signed_out: "Not signed in", checking: "Signing in...",
+      not_configured: "Not set up",
+    }[latest.account] || "Unknown";
     $("feed-now").disabled = !latest.can_control || latest.stale || Boolean(latest.error) || !device || !device.can_feed;
     $("permission").textContent = !latest.can_control ? "Ask an admin to enable guest feeding." :
       device && !device.supported ? device.control_note : "A screen confirmation is required. No automatic retries.";

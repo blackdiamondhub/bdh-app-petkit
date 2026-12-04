@@ -46,8 +46,10 @@ class IncompleteRefresh(CloudError):
 
 
 def credentials():
+    # The email used to be a SECRET setting; older installs may only have that.
+    email = str(config.setting("email", "") or "").strip() or config.secret("email")
     return (
-        config.secret("email"),
+        email,
         config.secret("password"),
         str(config.setting("region", "US")).strip().upper(),
     )
@@ -72,7 +74,8 @@ class SingleAttemptRequest(PrepReq):
 
 class LocalFeederRecord(FeederRecord):
     @classmethod
-    def query_param(cls, device, device_data=None, **kwargs):
+    def query_param(cls, device, device_data=None, request_date=None, **kwargs):
+        # request_date is ignored: the record day is always the feeder's local day.
         zone = domain.feeder_zone(device_data)[0]
         return super().query_param(device, request_date=datetime.now(zone).strftime("%Y%m%d"))
 
@@ -98,8 +101,9 @@ class StrictClient(PetKitClient):
             raise IncompleteRefresh("PETKIT returned invalid feeding history.")
         await self._handle_device_records(device, record, device.device_type)
 
-    def _prepare_tasks(self, device_list):
-        feeders = [device for device in device_list if device.device_type in DEVICES_FEEDER]
+    def _prepare_tasks(self, device_list, device_id=None):
+        feeders = [device for device in device_list if device.device_type in DEVICES_FEEDER
+                   and (device_id is None or device.device_id == device_id)]
         return (
             [self._fetch_device_data(device, Feeder) for device in feeders],
             [self._fetch_device_data(device, cls)
@@ -143,6 +147,10 @@ class Bridge:
         future = asyncio.run_coroutine_threadsafe(self._run(operation, *args), self._loop)
         # _run has a bounded timeout. Do not cancel/replay a request if the caller disconnects.
         return future.result(timeout=100)
+
+    def signed_in(self, current):
+        """Whether the last login with these credentials succeeded and is still in use."""
+        return self._client is not None and self._credentials == current
 
     async def _connect(self, current):
         email, password, region = current
