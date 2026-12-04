@@ -155,11 +155,9 @@ class DomainTests(SimpleTestCase):
                 self.assertEqual(domain.clock_text(seconds, True), twelve)
                 self.assertEqual(domain.clock_text(seconds, False), twenty_four)
         from bdh_sdk.units import IMPERIAL, METRIC
-        for system, twelve in ((IMPERIAL, True), (METRIC, False)):
+        for system in (IMPERIAL, METRIC):  # the clock is not tied to units (Canada: metric, 12-hour)
             with patch("bdh_sdk.units.system", return_value=system):
-                self.assertIs(domain.twelve_hour(), twelve)
-        with patch("bdh_sdk.units.system", side_effect=RuntimeError("hub unreachable")):
-            self.assertIs(domain.twelve_hour(), False)
+                self.assertIs(domain.twelve_hour(), True)
 
     def test_tile_subtitle_is_name_dot_next_meal_in_the_hub_time_format(self):
         device = domain.live(entry()["public"], datetime(2026, 12, 4, 6, tzinfo=ZoneInfo("America/Los_Angeles")))
@@ -450,16 +448,17 @@ class AppTests(TransactionTestCase):
                 for instruction in ("admin", "settings", "Connect", "Choose", "Check"):
                     self.assertNotIn(instruction, text)
 
-    def test_tile_and_page_follow_the_hub_units_for_12_or_24_hour_time(self):
-        for units, twelve in (("imperial", True), ("metric", False)):
+    def test_tile_page_and_voice_use_the_12_hour_hub_clock_on_metric_and_imperial_hubs(self):
+        for units in ("imperial", "metric"):
             with self.subTest(units=units), patch("bdh_sdk.units.system", return_value=units):
-                text = homepage.status().text
-                self.assertRegex(text, r"^Kitchen feeder · Next\u00a0meal\u00a0(8:00\u00a0AM|08:00)$")
-                self.assertEqual(text.endswith("AM"), twelve)
+                self.assertEqual(homepage.status().text, "Kitchen feeder · Next\u00a0meal\u00a08:00\u00a0AM")
                 body = self.client.get(reverse("petkit_state")).json()
-                self.assertIs(body["clock_24h"], not twelve)
-                self.assertTrue(all(row["when"].endswith(("AM", "PM")) == twelve
-                                    for row in body["device"]["history"]))
+                self.assertIs(body["clock_24h"], False)
+                self.assertTrue(body["device"]["history"])
+                self.assertTrue(all(row["when"].endswith(("AM", "PM")) for row in body["device"]["history"]))
+                spoken = assistant.run_tool("next_meal", {}, mode=GUEST)
+                self.assertIn(" at 8:00 AM, ", spoken)
+                self.assertNotRegex(spoken, r"\b\d{2}:\d{2}\b")  # never "08:00" or "17:22"
 
     def test_state_lists_every_schedule_amount_with_cups(self):
         device = self.client.get(reverse("petkit_state")).json()["device"]

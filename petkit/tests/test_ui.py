@@ -66,7 +66,7 @@ class BrowserTests(StaticLiveServerTestCase):
         self.night = patch("petkit.views.is_night", return_value=False)
         self.night.start()
         self.addCleanup(self.night.stop)
-        # An imperial (12-hour) hub, like Mercer Island; tests that need 24-hour patch it.
+        # An imperial hub, like Mercer Island (the clock is 12-hour on metric hubs too).
         units = patch("bdh_sdk.units.system", return_value="imperial")
         units.start()
         self.addCleanup(units.stop)
@@ -305,7 +305,7 @@ class BrowserTests(StaticLiveServerTestCase):
             row["date"] = today
         cache([device])
         with patch("petkit.views.hub_zone", return_value="America/Los_Angeles"):
-            for units, first in (("imperial", "Today 8:20 AM"), ("metric", "Today 08:20")):
+            for units, first in (("imperial", "Today 8:20 AM"), ("metric", "Today 8:20 AM")):
                 with self.subTest(units=units), patch("bdh_sdk.units.system", return_value=units):
                     self.open()
                     self.page.get_by_role("tab", name="History", exact=True).click()

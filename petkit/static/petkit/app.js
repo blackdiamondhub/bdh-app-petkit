@@ -170,7 +170,7 @@
   };
   const withCups = (amount, cups) => (cups ? `${amount} · ${cups}` : amount);
   // A feeder wall-clock time ("07:30"), shown as written: it is already in the feeder's zone.
-  // 12- or 24-hour follows the hub (its units setting), the same as the hub tile.
+  // 12-hour like the hub clock (the server sends clock_24h; it is false at every site today).
   const hour12 = () => !(latest && latest.clock_24h);
   const timeText = (hhmm) => {
     const [hours, minutes] = hhmm.split(":").map(Number);

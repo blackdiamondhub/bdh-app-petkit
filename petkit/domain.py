@@ -168,12 +168,11 @@ def clock_time(seconds):
 
 
 def twelve_hour():
-    """Whether the hub shows 12-hour times: it follows the hub's units (imperial = 12-hour)."""
-    from bdh_sdk.units import IMPERIAL, system
-    try:
-        return system() == IMPERIAL
-    except Exception:  # noqa: BLE001 - an unreadable hub setting falls back to the SDK default
-        return False
+    """The hub clock is 12-hour at every site, so PETKIT times match it ("5:22 PM").
+
+    Not tied to units: Canada is metric but reads a 12-hour clock. A hub-wide clock
+    setting, when there is one, plugs in here."""
+    return True
 
 
 def clock_text(seconds, twelve):

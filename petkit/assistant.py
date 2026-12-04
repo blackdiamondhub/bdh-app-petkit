@@ -1,7 +1,7 @@
 from bdh_sdk import ADMIN_ONLY, ALL_MODES
 from bdh_sdk.tools import Tool, ToolError, ToolResult, validate_args
 
-from . import service, worker
+from . import domain, service, worker
 
 NUMBERS = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five"}
 
@@ -54,7 +54,8 @@ def run_tool(tool_id, args, mode=None):
             return current["error"] or "PETKIT status is unavailable."
         if tool_id == "next_meal":
             meal = device["next_meal"]
-            return (f'Next meal: {meal["date"]} at {meal["time"]}, {meal["amount"]}, '
+            at = domain.clock_text(meal["seconds"], domain.twelve_hour())
+            return (f'Next meal: {meal["date"]} at {at}, {meal["amount"]}, '
                     f'{device["timezone"]}. This is a schedule, not a dispensing confirmation.'
                     if meal else "No upcoming meal is listed in the PETKIT schedule.")
         if tool_id == "feeding_history":
