@@ -262,9 +262,16 @@ class BrowserTests(StaticLiveServerTestCase):
             self.page.get_by_role("button", name="Add meal", exact=True).click()
             self.page.get_by_label("Name", exact=True).fill("Dinner")
             self.page.get_by_label("Time", exact=True).fill("18:00")
-            self.page.get_by_role("button", name="Review change", exact=True).click()
-            self.page.locator("#review-dialog").wait_for(state="visible")
-            self.assertIn("18:00", self.page.locator("#review-summary").inner_text())
+            self.page.locator("#meal-portions").select_option("3")
+            with patch("petkit.service.prepare_plan", wraps=service.prepare_plan) as prepare:
+                self.page.get_by_role("button", name="Review change", exact=True).click()
+                self.page.locator("#review-dialog").wait_for(state="visible")
+            change = prepare.call_args.args[0]
+            self.assertEqual((change["time"], change["portions"]), ("18:00", 3))
+            self.assertIs(type(change["portions"]), int)
+            summary = self.page.locator("#review-summary").inner_text()
+            self.assertIn("6:00 PM, 3 portions · 0.3 cup", summary)
+            self.assertNotRegex(summary, r"\b\d{2}:\d{2}\b")
             self.page.locator("#review-dialog [data-close]").click()
             cache([entry(pim=0)])
             self.page.get_by_role("button", name="Refresh", exact=True).click()
@@ -328,6 +335,33 @@ class BrowserTests(StaticLiveServerTestCase):
                           return tops.size > words;
                         }).map((el) => el.textContent)""")
                     self.assertEqual(split, [])
+                    # No wrapped line may start with "·", and an amount ("1 portion · 0.1 cup")
+                    # never splits over two lines.
+                    orphans = self.page.locator("#record-list").evaluate("""(list) => {
+                        const found = [];
+                        const amount = /\\d+ portions? · [\\d.]+ cups?/g;
+                        const walk = document.createTreeWalker(list, NodeFilter.SHOW_TEXT);
+                        const top = (text, at) => {
+                          const range = document.createRange();
+                          range.setStart(text, at);
+                          range.setEnd(text, at + 1);
+                          return Math.round(range.getBoundingClientRect().top);
+                        };
+                        for (let text = walk.nextNode(); text; text = walk.nextNode()) {
+                          const value = text.data;
+                          for (let at = value.indexOf('·'); at > 0; at = value.indexOf('·', at + 1)) {
+                            let before = at - 1;
+                            while (before >= 0 && value[before] === ' ') before -= 1;
+                            if (before >= 0 && top(text, at) > top(text, before)) found.push(value);
+                          }
+                          for (const match of value.matchAll(amount)) {
+                            const end = match.index + match[0].length - 1;
+                            if (top(text, end) > top(text, match.index)) found.push(match[0]);
+                          }
+                        }
+                        return found;
+                      }""")
+                    self.assertEqual(orphans, [])
         self.assertEqual(self.errors, [])
 
     def test_voice_confirmation_is_a_hold_that_sends_once(self):

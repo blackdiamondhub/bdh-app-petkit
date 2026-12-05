@@ -291,12 +291,19 @@ def prepare_plan(change, expected_revision, mode, actor=""):
         raise AppError(str(exc)) from None
     day = domain.DAY_NAMES[change["day"] - 1]
     operation = change["operation"]
+    twelve = domain.twelve_hour()
+    # Shown in the hub's clock format ("6:00 PM"); the saved change keeps "HH:MM" and int portions.
     if operation == "pause":
         summary = f'{"Pause" if change["paused"] else "Resume"} {day} meals'
     elif operation == "remove":
-        summary = f'Remove {day} meal at {domain.clock_time(change["original_seconds"])}'
+        summary = f'Remove {day} meal at {domain.clock_text(change["original_seconds"], twelve)}'
     else:
-        summary = f'{operation.title()} {day} meal: {change["time"]}, {change["portions"]} portions'
+        hours, minutes = map(int, change["time"].split(":"))
+        count = change["portions"]
+        amount = f'{count} portion{"s" if count != 1 else ""}'
+        cups = domain.cups_label(count, device["model_code"])
+        summary = (f'{operation.title()} {day} meal: {domain.clock_text(hours * 3600 + minutes * 60, twelve)}, '
+                   f'{amount}{f" · {cups}" if cups else ""}')
     return _new_draft("plan", device, {"change": change, "revision": expected_revision},
                       mode, actor, summary)
 

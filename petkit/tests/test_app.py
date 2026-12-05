@@ -460,6 +460,19 @@ class AppTests(TransactionTestCase):
                 self.assertIn(" at 8:00 AM, ", spoken)
                 self.assertNotRegex(spoken, r"\b\d{2}:\d{2}\b")  # never "08:00" or "17:22"
 
+    def test_voice_says_no_upcoming_meal_for_an_empty_or_all_paused_schedule(self):
+        for name, daily in (("empty", [{**day, "items": []} for day in plan()]),
+                            ("all paused", [{**day, "suspended": 1} for day in plan()])):
+            with self.subTest(name):
+                device = feeder()
+                device.feed_plan = FeedPlan(feedDailyList=daily)
+                raw = {"feedDailyList": daily, "userId": "private-user-id"}
+                public = domain.describe(device, raw)
+                cache([{"public": public, "plan": raw}])
+                self.assertIsNone(service.snapshot()["device"]["next_meal"])
+                self.assertEqual(assistant.run_tool("next_meal", {}, mode=GUEST),
+                                 "No upcoming meal is listed in the PETKIT schedule.")
+
     def test_state_lists_every_schedule_amount_with_cups(self):
         device = self.client.get(reverse("petkit_state")).json()["device"]
         self.assertTrue(device["amount_choices"])

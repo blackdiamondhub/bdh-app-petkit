@@ -120,6 +120,7 @@ body.petkit-page { background: var(--cp-bg); color: var(--cp-text); font-size: 1
 .pk-meal-row:last-child, .pk-record-row:last-child { border-bottom: 0; }
 .pk-record-row { align-items: flex-start; }
 .pk-when { white-space: nowrap; min-width: 11em; }
+.pk-record-amount { white-space: nowrap; }
 .pk-meal-clock { min-width: 120px; font-size: 26px; font-weight: 600; }
 .pk-grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .pk-grow strong { display: block; }

@@ -310,8 +310,10 @@
       const when = record.when || `${record.date} ${record.time}`;
       row.appendChild(node("span", when, "pk-muted pk-when"));
       const detail = node("div", "", "pk-grow");
-      detail.append(node("strong", record.name),
-        node("p", `${record.source} · ${withCups(record.amount, record.cups)}`, "pk-muted"));
+      // The amount ("1 portion · 0.1 cup") never splits, so no line starts with "·".
+      const line = node("p", `${record.source} · `, "pk-muted");
+      line.appendChild(node("span", withCups(record.amount, record.cups), "pk-record-amount"));
+      detail.append(node("strong", record.name), line);
       row.append(detail, node("span", record.outcome, "pk-muted"));
       list.appendChild(row);
     });

@@ -54,10 +54,11 @@ def run_tool(tool_id, args, mode=None):
             return current["error"] or "PETKIT status is unavailable."
         if tool_id == "next_meal":
             meal = device["next_meal"]
+            if not meal:
+                return "No upcoming meal is listed in the PETKIT schedule."
             at = domain.clock_text(meal["seconds"], domain.twelve_hour())
             return (f'Next meal: {meal["date"]} at {at}, {meal["amount"]}, '
-                    f'{device["timezone"]}. This is a schedule, not a dispensing confirmation.'
-                    if meal else "No upcoming meal is listed in the PETKIT schedule.")
+                    f'{device["timezone"]}. This is a schedule, not a dispensing confirmation.')
         if tool_id == "feeding_history":
             return {"records": device["history"][:5], "hub_requests": service.recent_actions()[:3],
                     "note": "Accepted and unconfirmed requests do not prove dispensing or eating."}
