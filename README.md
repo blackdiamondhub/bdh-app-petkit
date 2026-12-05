@@ -35,6 +35,11 @@ before taking another feed. Schedule saves don't start or wait for this cooldown
 downloads or bowl-consumption tracking is enabled. History initially reflects
 the current feeder-local day returned by PETKIT.
 
+Schedule amounts read like the feed chips ("2 portions · 0.2 cup"). Times are 12-hour
+("5:22 PM"), matching the hub clock at every site, on the page, on the hub tile
+("Fresh Element Solo · Next meal 5:22 PM") and in voice answers. They don't follow the
+units setting (Canada is metric but uses a 12-hour clock).
+
 Schedules run on PETKIT/the feeder, not hub timers. The editor preserves other
 days and supported meal metadata, rereads the cloud plan before sending and
 rejects stale drafts. Unknown plan shapes/item fields are read-only rather than

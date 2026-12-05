@@ -170,14 +170,18 @@
   };
   const withCups = (amount, cups) => (cups ? `${amount} · ${cups}` : amount);
   // A feeder wall-clock time ("07:30"), shown as written: it is already in the feeder's zone.
+  // 12-hour like the hub clock (the server sends clock_24h; it is false at every site today).
+  const hour12 = () => !(latest && latest.clock_24h);
   const timeText = (hhmm) => {
     const [hours, minutes] = hhmm.split(":").map(Number);
-    return new Date(2000, 0, 1, hours, minutes).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    if (!hour12()) return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
+    return `${hours % 12 || 12}:${String(minutes).padStart(2, "0")} ${hours < 12 ? "AM" : "PM"}`;
   };
   // A moment, shown in the hub's zone (not the browser's).
   const hubTime = (date, options) => {
-    try { return date.toLocaleString([], { ...options, timeZone: latest && latest.hub_zone }); }
-    catch (error) { return date.toLocaleString([], options); }
+    const opts = { ...options, hour12: hour12() };
+    try { return date.toLocaleString([], { ...opts, timeZone: latest && latest.hub_zone }); }
+    catch (error) { return date.toLocaleString([], opts); }
   };
   const cupsFor = (count) => {
     const choice = feedNow && feedNow.choices.find((entry) => entry.portions === count);
@@ -263,6 +267,11 @@
   }
   function renderSchedule() {
     const device = latest && latest.device;
+    // Each editor amount in the same words as the feed chips ("2 portions · 0.2 cup").
+    ((device && device.amount_choices) || []).forEach((choice) => {
+      const option = $("meal-portions").querySelector(`option[value="${choice.portions}"]`);
+      if (option) option.textContent = choice.label;
+    });
     const editable = canEdit();
     $("add-meal").disabled = !editable;
     $("pause-day").disabled = !editable;
@@ -297,12 +306,14 @@
     if (!records.length) list.appendChild(node("p", "No records today.", "pk-note"));
     records.forEach((record) => {
       const row = node("div", "", "pk-record-row");
-      const date = record.date.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
-      const clockText = /^\d{2}:\d{2}$/.test(record.time) ? timeText(record.time) : record.time;
-      row.appendChild(node("span", `${date} ${clockText}`, "pk-muted"));
+      // "Today 8:20 AM": worked out by the hub, in its zone and time format.
+      const when = record.when || `${record.date} ${record.time}`;
+      row.appendChild(node("span", when, "pk-muted pk-when"));
       const detail = node("div", "", "pk-grow");
-      detail.append(node("strong", record.name),
-        node("p", `${record.source} · ${withCups(record.amount, record.cups)}`, "pk-muted"));
+      // The amount ("1 portion · 0.1 cup") never splits, so no line starts with "·".
+      const line = node("p", `${record.source} · `, "pk-muted");
+      line.appendChild(node("span", withCups(record.amount, record.cups), "pk-record-amount"));
+      detail.append(node("strong", record.name), line);
       row.append(detail, node("span", record.outcome, "pk-muted"));
       list.appendChild(row);
     });
@@ -416,7 +427,7 @@
     $("meal-day-label").textContent = `${$("schedule-day").selectedOptions[0].textContent} · ${latest.device.zone_label}`;
     $("meal-name").value = meal ? meal.name : "Meal";
     $("meal-clock").value = meal ? meal.time : "08:00";
-    $("meal-portions").value = meal ? meal.portions : 1;
+    $("meal-portions").value = String(meal ? meal.portions : 1);
     $("meal-dialog").showModal();
   }
   document.querySelectorAll("[data-close]").forEach((entry) =>

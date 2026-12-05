@@ -3,7 +3,7 @@ import hmac
 import json
 from datetime import datetime
 from secrets import token_urlsafe
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from bdh_sdk import ADMIN, GUEST, location
 from bdh_sdk.auth import is_admin
@@ -14,7 +14,7 @@ from django.urls import reverse
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST
 
-from . import service, worker
+from . import domain, service, worker
 
 
 def _mode(request):
@@ -85,6 +85,21 @@ def index(request):
     return _page(request, "petkit/index.html")
 
 
+def dated(device, twelve, now=None):
+    """History rows with ``when`` ("Today 8:20 AM"), in the hub's zone and time format."""
+    if not device:
+        return device
+    feeder_zone = domain.zone_from(device.get("zone"))
+    try:
+        zone = ZoneInfo(hub_zone())
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = ZoneInfo(settings.TIME_ZONE)
+    now = now or datetime.now(zone)
+    return {**device, "history": [
+        {**row, "when": domain.when_text(row["date"], row["time"], feeder_zone, zone, now, twelve)}
+        for row in device.get("history") or []]}
+
+
 @require_GET
 @never_cache
 def state(request):
@@ -92,8 +107,10 @@ def state(request):
         mode = _mode(request)
         worker.refresh(5)
         current = service.snapshot()
+        twelve = domain.twelve_hour()
         return JsonResponse({
-            **current, "can_control": service.can_control(mode),
+            **current, "device": dated(current["device"], twelve), "clock_24h": not twelve,
+            "can_control": service.can_control(mode),
             "is_admin": mode == ADMIN, "actions": service.recent_actions(),
             "feed": service.feed_state(current["device"]), "night": is_night(), "hub_zone": hub_zone(),
         })
