@@ -15,7 +15,7 @@ jobs:
           python-version: "3.13"
       - name: Install test dependencies
         run: |
-          python -m pip install "bdh-sdk[runtime] @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.63.0b1/bdh_sdk-0.63.0b1-py3-none-any.whl"
+          python -m pip install "bdh-sdk[runtime] @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.63.0/bdh_sdk-0.63.0-py3-none-any.whl"
           python -m pip install -e ".[test]"
           python -m playwright install --with-deps chromium
       - name: Check and test
@@ -30,5 +30,4 @@ jobs:
     uses: blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0
     with:
       app_id: petkit
-      # The hold button ships in this SDK beta; drop the pin once v0 has it.
-      sdk_ref: v0.63.0b1
+      sdk_ref: v0.63.0
