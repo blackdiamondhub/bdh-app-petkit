@@ -359,6 +359,10 @@ class AppTests(TransactionTestCase):
         assert_plugin_importable("petkit.plugin")
         self.assertIn("Kitchen feeder", homepage.status().text)
 
+    def test_tile_uses_the_brand_name(self):
+        # The hub shows this title (hub #483); PETKIT's own casing is "PetKit".
+        self.assertEqual([tile.title for tile in spec.tiles], ["PetKit"])
+
     def test_first_read_after_wake_waits_for_a_fresh_sync(self):
         cache(updated_at=timezone.now().timestamp() - 3600)
         sync = lambda: threading.Thread(target=worker.tick)        .start()

@@ -3,7 +3,7 @@ from django.apps import AppConfig
 
 class HubAppConfig(AppConfig):
     name = "petkit"
-    verbose_name = "Petkit"
+    verbose_name = "PetKit"
     default_auto_field = "django.db.models.BigAutoField"
 
     def ready(self):

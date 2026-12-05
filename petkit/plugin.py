@@ -6,7 +6,7 @@ spec = PluginSpec(
     app="petkit",
     urls="petkit.urls",
     tiles=(
-        Tile("Petkit", "petkit_index", "petkit/hub/icon.svg",
+        Tile("PetKit", "petkit_index", "petkit/hub/icon.svg",
              section="lodge", modes=ALL_MODES, subtitle="Pet feeding"),
     ),
     status="petkit.homepage.status",
