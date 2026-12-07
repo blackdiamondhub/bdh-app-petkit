@@ -204,6 +204,7 @@
   function blocked() {
     if (!hasHold()) return "Not ready";
     if (!latest) return loading ? "Loading" : "Not ready";
+    if (latest.writes_moved) return "Update PetKit";
     if (!latest.can_control) return "Admins only";
     const left = cooldownLeft();
     if (left > 0) return `Next feed ${clock(left)}`;
@@ -218,7 +219,7 @@
   function renderFeed() {
     let state = hold.dataset.hold || "idle";
     const device = latest && latest.device;
-    const usable = Boolean(latest && latest.can_control && device && device.supported);
+    const usable = Boolean(latest && !latest.writes_moved && latest.can_control && device && device.supported);
     const why = blocked();
     // Feeding became unavailable under a finger: stop the hold before it can complete.
     if (state === "holding" && why) { cancelHold(hold); state = hold.dataset.hold || "idle"; }
@@ -262,7 +263,7 @@
   hold.addEventListener("bdh:holdcancel", renderFeed);
 
   function canEdit() {
-    return Boolean(latest && latest.is_admin && !latest.stale && !latest.error &&
+    return Boolean(latest && !latest.writes_moved && latest.is_admin && !latest.stale && !latest.error &&
       latest.device && latest.device.online === true && latest.device.plan_editable);
   }
   function renderSchedule() {
@@ -365,7 +366,7 @@
   }
   function render() {
     document.body.classList.toggle("theme-night", Boolean(latest.night));
-    message("notice", latest.error || (latest.stale ? "Showing an out-of-date status." : ""));
+    message("notice", latest.writes_moved || latest.error || (latest.stale ? "Showing an out-of-date status." : ""));
     $("sync-label").textContent = latest.updated_at ?
       `Updated ${hubTime(new Date(latest.updated_at * 1000), { hour: "numeric", minute: "2-digit" })}` :
       "Not synced yet";

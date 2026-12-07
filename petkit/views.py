@@ -15,6 +15,7 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST
 
 from . import domain, service, worker
+from .errors import WRITES_MOVED
 
 
 def _mode(request):
@@ -110,7 +111,7 @@ def state(request):
         twelve = domain.twelve_hour()
         return JsonResponse({
             **current, "device": dated(current["device"], twelve), "clock_24h": not twelve,
-            "can_control": service.can_control(mode),
+            "can_control": service.can_control(mode), "writes_moved": WRITES_MOVED,
             "is_admin": mode == ADMIN, "actions": service.recent_actions(),
             "feed": service.feed_state(current["device"]), "night": is_night(), "hub_zone": hub_zone(),
         })
@@ -180,22 +181,8 @@ def _draft_response(draft):
 @require_GET
 @never_cache
 def confirmation(request, draft_id):
-    try:
-        # The first screen to open a voice request owns it.
-        draft = service.get_draft(draft_id, _mode(request), _actor(request), claim_screen=True)
-    except service.AppError as exc:
-        return _page(request, "petkit/confirm.html", {"error": str(exc)}, status=exc.status)
-    portions = draft.payload.get("portions") if draft.kind == "feed" else None
-    device = service.snapshot()["device"]
-    device = device if device and device["id"] == draft.device_id else None
-    food = device and device.get("food_low")
-    return _page(request, "petkit/confirm.html", {
-        "draft": draft, "can_submit": draft.state == "draft" and draft.expires_at > service.timezone.now(),
-        "portions": portions, "cups": service.domain.cups_label(portions, draft.model),
-        "model": device["model"] if device else "",
-        "food_warning": None if device is None or food is False else ("Food low" if food else "Food level unknown"),
-        "cooldown": service.cooldown_left(draft.device_id) if draft.kind == "feed" else 0,
-    })
+    """0.2.1: feeding moved to the hub, so an old voice request can only say so."""
+    return _page(request, "petkit/confirm.html", {"error": WRITES_MOVED}, status=503)
 
 
 @require_POST

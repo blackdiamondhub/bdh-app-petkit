@@ -25,6 +25,7 @@ from pypetkitapi.feeder_container import Feeder, FeederRecord, FeedPlan
 from tenacity import stop_after_attempt
 
 from . import config, domain
+from .errors import WritesMoved
 
 log = logging.getLogger(__name__)
 # Upstream errors/debug output can contain credentials, tokens and media URLs.
@@ -123,6 +124,10 @@ class StrictClient(PetKitClient):
                 raise AuthenticationError("PETKIT sign-in failed. Check the account and region in admin settings.")
             raise IncompleteRefresh("PETKIT returned an incomplete update. Controls are unavailable.")
         return True
+
+    async def send_api_request(self, *args, **kwargs):
+        # 0.2.1 never writes to PETKIT (see errors.WritesMoved): refuse before any byte is sent.
+        raise WritesMoved()
 
     async def _execute_stats_tasks(self):
         # No pet profiles, consumption statistics, cameras or media are required.
@@ -223,12 +228,14 @@ async def read(client):
 
 
 async def feed(client, device_id, amount):
+    raise WritesMoved()
     accepted = await client.send_api_request(int(device_id), FeederCommand.MANUAL_FEED, {"amount": amount})
     if accepted is not True:
         raise CloudError("PETKIT did not acknowledge the feed command. Do not retry without checking the feeder.")
 
 
 async def save_plan(client, device_id, days):
+    raise WritesMoved()
     accepted = await client.send_api_request(int(device_id), FeederCommand.SAVE_FEED, days)
     if accepted is not True:
         raise CloudError("PETKIT did not acknowledge the schedule change. Reload before trying again.")

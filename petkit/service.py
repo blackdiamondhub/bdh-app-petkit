@@ -24,7 +24,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from . import cloud, config, domain
-from .errors import AppError, Conflict, PermissionDenied, Unavailable
+from .errors import AppError, Conflict, PermissionDenied, Unavailable, WritesMoved
 from .models import ActionDraft, DeviceGate
 
 log = logging.getLogger(__name__)
@@ -165,6 +165,8 @@ def snapshot():
 
 
 def _usable(mode, kind):
+    if kind in ("feed", "plan"):
+        raise WritesMoved()
     if mode not in ALL_MODES or (kind == "plan" and mode != ADMIN) or not can_control(mode):
         raise PermissionDenied("Admin access is required." if kind == "plan" else
                                "Feeding is not permitted. Ask an admin to review guest feeding settings.",
@@ -256,6 +258,7 @@ def feed_now(count, mode, actor="", intent=None, scope=None):
     key, so the same request can never send twice (a replay, a retry after the cooldown or
     a restart all find it used). ``scope`` is what the page was showing (account and feeder).
     """
+    raise WritesMoved()
     if type(count) is not int or count not in domain.FEED_CHOICES:
         raise AppError("Choose 1 to 5 portions.", reason="Choose an amount")
     key = _intent(intent)
@@ -273,6 +276,7 @@ def feed_now(count, mode, actor="", intent=None, scope=None):
 
 
 def prepare_feed(count, mode, actor="", pk=None):
+    raise WritesMoved()
     if type(count) is not int or count not in range(1, 6):
         raise AppError("Choose 1 to 5 portions.")
     device = _usable(mode, "feed")
@@ -281,6 +285,7 @@ def prepare_feed(count, mode, actor="", pk=None):
 
 
 def prepare_plan(change, expected_revision, mode, actor=""):
+    raise WritesMoved()
     device = _usable(mode, "plan")
     if expected_revision != device["plan_revision"]:
         raise Conflict("The schedule has changed. Reload it before editing.")
@@ -393,6 +398,7 @@ def _release(draft):
 
 
 async def _execute(client, draft, authorize_send):
+    raise WritesMoved()
     devices = await cloud.read(client)
     entry = next((item for item in devices if item["public"]["id"] == draft.device_id), None)
     if entry is None or entry["public"]["model_code"] != draft.model:
@@ -418,6 +424,7 @@ async def _execute(client, draft, authorize_send):
 
 
 def confirm(draft_id, mode, actor=""):
+    raise WritesMoved()
     draft = get_draft(draft_id, mode, actor)
     _usable(mode, draft.kind)
     draft = _claim(draft.pk)

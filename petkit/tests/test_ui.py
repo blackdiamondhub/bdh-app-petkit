@@ -1,7 +1,8 @@
 import os
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from unittest import skipUnless
+from unittest import skip, skipUnless
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -13,6 +14,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from petkit import cloud, service
+from petkit.errors import WRITES_MOVED
 from petkit.models import DeviceGate
 from petkit.plugin import spec
 from petkit.tests.test_app import cache, configure, entry
@@ -590,3 +592,70 @@ class BrowserTests(StaticLiveServerTestCase):
                 gap = hold.bounding_box()["y"] - (warn.bounding_box()["y"] + warn.bounding_box()["height"])
                 self.assertGreaterEqual(gap, 12)
         self.assertEqual(self.errors, [])
+
+    def test_0_2_1_says_update_petkit_everywhere_and_never_posts_a_write(self):
+        """0.2.1 is the rollback floor: every write control is off, with one reason, for admins and guests."""
+        posts = []
+        self.page.on("request", lambda r: posts.append(r.url) if r.method == "POST" else None)
+        for admin in (True, False):
+            with self.subTest(admin=admin), patch("petkit.views.is_admin", return_value=admin):
+                self.open()
+                self.assertEqual(self.label(), "Update PetKit")
+                self.assertTrue(self.hold.is_disabled())
+                for chip in self.page.locator(".pk-chip").all():
+                    self.assertTrue(chip.is_disabled())
+                notice = self.page.locator("#notice")
+                self.assertTrue(notice.is_visible())
+                self.assertEqual(notice.inner_text().strip(), WRITES_MOVED)
+                self.shots(f"update-petkit-{'admin' if admin else 'guest'}")
+                self.press(self.hold, 3500)
+                self.page.wait_for_timeout(300)
+                self.page.get_by_role("tab", name="Schedule", exact=True).click()
+                self.assertTrue(self.page.locator("#add-meal").is_disabled())
+                self.assertTrue(self.page.locator("#pause-day").is_disabled())
+                self.shots(f"update-petkit-{'admin' if admin else 'guest'}-schedule")
+        # A voice request from before the update can only say so.
+        response = self.page.goto(f'{self.live_server_url}{reverse("petkit_confirmation", args=[uuid.uuid4()])}')
+        self.assertEqual(response.status, 503)
+        self.assertIn(WRITES_MOVED, self.page.locator("#petkit-confirm").inner_text())
+        self.assertEqual(self.page.locator("#voice-hold").count(), 0)
+        self.shots("update-petkit-voice")
+        self.assertEqual(posts, [])
+        self.assertEqual(self.errors, [])
+
+    def shots(self, name):
+        """Screenshots for UX review when PETKIT_SHOTS names a directory (desktop widths and a phone)."""
+        out = os.environ.get("PETKIT_SHOTS")
+        if not out:
+            return
+        size = self.page.viewport_size
+        for width, height in ((1920, 1080), (1680, 1050), (1440, 900), (1280, 800), (390, 844)):
+            self.page.set_viewport_size({"width": width, "height": height})
+            self.page.wait_for_timeout(200)
+            self.page.screenshot(path=os.path.join(out, f"{name}-{width}.png"), full_page=True)
+        self.page.set_viewport_size(size)
+
+
+# 0.2.1 disables every write control ("Update PetKit"), so these 0.2.0 tests of holds, chips,
+# cooldown labels, the voice hold and the schedule editor can't pass here;
+# test_0_2_1_says_update_petkit_everywhere_and_never_posts_a_write covers 0.2.1. 0.3.0 replaces them.
+WRITES_OFF = "0.2.1 turns every write control off; see test_0_2_1_says_update_petkit_everywhere"
+for _name in (
+    "test_kiosk_pill_text_sizes_cups_and_night_theme",
+    "test_mouse_hold_feeds_once_and_short_or_slid_presses_do_not",
+    "test_cooldown_counts_down_instead_of_the_button",
+    "test_low_food_warns_but_feeding_stays_available",
+    "test_guests_and_offline_feeders_get_a_short_reason",
+    "test_admin_schedule_edit_is_reviewed_without_sending",
+    "test_schedule_amounts_show_cups_and_fit_every_phone_width",
+    "test_voice_confirmation_is_a_hold_that_sends_once",
+    "test_results_follow_the_no_send_contract_on_both_surfaces",
+    "test_old_webview_without_newer_apis_still_feeds",
+    "test_touch_and_pen_holds_feed_and_short_or_slid_ones_do_not",
+    "test_a_hold_in_progress_stops_when_feeding_becomes_unavailable",
+    "test_voice_hold_rechecks_and_stops_for_another_screens_feed_or_an_offline_feeder",
+    "test_an_older_status_reply_cannot_undo_a_cooldown",
+    "test_unknown_food_is_amber_when_reported_live_and_plain_when_stale",
+    "test_voice_food_warning_is_amber_and_spaced_from_the_hold",
+):
+    setattr(BrowserTests, _name, skip(WRITES_OFF)(getattr(BrowserTests, _name)))
