@@ -30,4 +30,3 @@ jobs:
     uses: blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0
     with:
       app_id: petkit
-      sdk_ref: v0.63.0
