@@ -85,6 +85,8 @@ body.petkit-page { background: var(--cp-bg); color: var(--cp-text); font-size: 1
 .pk-pill[data-online="yes"] i { background: var(--cp-online); }
 .pk-pill[data-online="no"] i { background: var(--cp-offline); }
 .pk-facts { display: grid; grid-auto-flow: column; grid-auto-columns: max-content; justify-content: start; grid-column-gap: 56px; margin: 20px 0 24px; padding: 0 0 20px; border-bottom: 1px solid var(--cp-border); color: var(--cp-text-muted); font-size: 16px; }
+/* 0.2.1: nothing follows the facts any more, so no divider and no gap under them. */
+.pk-card > .pk-facts:last-child { margin-bottom: 0; padding-bottom: 0; border-bottom: 0; }
 .pk-facts > div > span { display: block; }
 .pk-facts b { display: flex; align-items: center; margin-top: 4px; color: var(--cp-text); font-size: 22px; font-weight: 600; white-space: nowrap; }
 .pk-facts b.pk-low { color: var(--cp-warning); }
@@ -137,6 +139,8 @@ body.petkit-page { background: var(--cp-bg); color: var(--cp-text); font-size: 1
 .pk-confirm h2 { font-size: 36px; margin-top: 8px; }
 .pk-amount { font-size: 22px; color: var(--cp-text-muted); margin: 8px 0 24px !important; }
 .pk-cancel { margin-top: 16px; padding-left: 0; }
+.pk-notice:not([hidden]), .pk-note-line { display: flex; align-items: flex-start; gap: 10px; }
+.pk-note-icon { color: var(--cp-warning); flex: none; line-height: inherit; margin-top: .2em; }
 @media (max-width: 760px) {
   body.petkit-page { font-size: 17px; }
   .pk { padding: 16px; }

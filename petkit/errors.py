@@ -19,7 +19,19 @@ class Unavailable(AppError):
     status = 503
 
 
-WRITES_MOVED = "Feeding moved to the hub. Update PetKit."
+#: What the page shows an admin: where feeding went and what to do.
+WRITES_MOVED_ADMIN = "Feeding moved to the hub. Update PetKit in Settings \u2192 Apps."
+#: What a guest sees: no hub, no update. The feeder runs its own stored schedule (it lives on the
+#: device and in the PETKIT cloud; this app never triggers meals), so scheduled meals still happen.
+WRITES_MOVED_GUEST = "Feeding isn't available here right now. Scheduled meals still happen."
+#: Everything else that may reach anyone (API errors, the voice reply): guest-safe and short.
+WRITES_MOVED = "Feeding isn't available right now."
+NOT_AVAILABLE = "Not available"
+
+
+def writes_note(admin):
+    """The notice for this viewer."""
+    return WRITES_MOVED_ADMIN if admin else WRITES_MOVED_GUEST
 
 
 class WritesMoved(Unavailable):
@@ -31,4 +43,4 @@ class WritesMoved(Unavailable):
     """
 
     def __init__(self, message=WRITES_MOVED):
-        super().__init__(message, reason="Update PetKit")
+        super().__init__(message, reason=NOT_AVAILABLE)

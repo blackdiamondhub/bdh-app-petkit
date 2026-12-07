@@ -14,7 +14,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from petkit import cloud, service
-from petkit.errors import WRITES_MOVED
+from petkit.errors import writes_note
 from petkit.models import DeviceGate
 from petkit.plugin import spec
 from petkit.tests.test_app import cache, configure, entry
@@ -185,8 +185,9 @@ class BrowserTests(StaticLiveServerTestCase):
                     self.assertGreaterEqual(row.bounding_box()["height"], 28)
                     self.assertAlmostEqual(label["y"] + label["height"] / 2, value["y"] + value["height"] / 2, delta=4)
                     self.assertGreater(value["x"], label["x"] + label["width"])
-                # Short labels never break mid-phrase ("Feed / now", "0.1 / cup").
-                for selector in ("#feed-heading", "#portion-cups"):
+                # Short labels never break mid-phrase ("Feed / now", "0.1 / cup"); 0.2.1 has no Feed now block.
+                for selector in [sel for sel in ("#feed-heading", "#portion-cups")
+                                 if self.page.locator(sel).count()]:
                     one_line = self.page.evaluate(
                         "s => { const e = document.querySelector(s); const lh = parseFloat(getComputedStyle(e).lineHeight)"
                         " || parseFloat(getComputedStyle(e).fontSize) * 1.3; return e.getClientRects().length === 1"
@@ -593,36 +594,64 @@ class BrowserTests(StaticLiveServerTestCase):
                 self.assertGreaterEqual(gap, 12)
         self.assertEqual(self.errors, [])
 
-    def test_0_2_1_says_update_petkit_everywhere_and_never_posts_a_write(self):
-        """0.2.1 is the rollback floor: every write control is off, with one reason, for admins and guests."""
+    def test_0_2_1_has_no_write_controls_and_tells_each_role_why(self):
+        """0.2.1 is the rollback floor: no write control is rendered, and each role gets its own note."""
         posts = []
         self.page.on("request", lambda r: posts.append(r.url) if r.method == "POST" else None)
+        gone = ("#feed-hold", ".pk-feed", "#feed-heading", "#portion-cups", ".pk-chip", "#pause-day",
+                "#add-meal", "#meal-dialog", "#review-dialog", "#send-confirm", "[data-bdh-hold]")
         for admin in (True, False):
-            with self.subTest(admin=admin), patch("petkit.views.is_admin", return_value=admin):
+            role = "admin" if admin else "guest"
+            with self.subTest(role=role), patch("petkit.views.is_admin", return_value=admin):
                 self.open()
-                self.assertEqual(self.label(), "Update PetKit")
-                self.assertTrue(self.hold.is_disabled())
-                for chip in self.page.locator(".pk-chip").all():
-                    self.assertTrue(chip.is_disabled())
+                for selector in gone:
+                    self.assertEqual(self.page.locator(selector).count(), 0, selector)
+                # Status rows and the next meal stay.
+                for selector in ("#online", "#food-status", "#desiccant", "#next-time"):
+                    self.assertTrue(self.page.locator(selector).is_visible(), selector)
                 notice = self.page.locator("#notice")
                 self.assertTrue(notice.is_visible())
-                self.assertEqual(notice.inner_text().strip(), WRITES_MOVED)
-                self.shots(f"update-petkit-{'admin' if admin else 'guest'}")
-                self.press(self.hold, 3500)
-                self.page.wait_for_timeout(300)
+                self.assertEqual(notice.inner_text().strip(), writes_note(admin))
+                self.assertEqual(notice.locator("i.fa-triangle-exclamation[aria-hidden=true]").count(), 1)
+                # The FA glyph actually drew (a missing glyph in the CDN's FA build is 0 px wide).
+                self.assertGreater(notice.locator("i").bounding_box()["width"], 8)
+                # No orphan divider where the Feed now block used to be.
+                self.assertEqual(self.page.locator(".pk-facts").evaluate(
+                    "el => getComputedStyle(el).borderBottomWidth"), "0px")
+                small = [entry for entry in self.page.evaluate(TEXT_SIZES) if entry[1] < 16]
+                self.assertEqual(small, [])
+                self.shots(f"update-petkit-{role}")
                 self.page.get_by_role("tab", name="Schedule", exact=True).click()
-                self.assertTrue(self.page.locator("#add-meal").is_disabled())
-                self.assertTrue(self.page.locator("#pause-day").is_disabled())
-                self.shots(f"update-petkit-{'admin' if admin else 'guest'}-schedule")
-        # A voice request from before the update can only say so.
-        response = self.page.goto(f'{self.live_server_url}{reverse("petkit_confirmation", args=[uuid.uuid4()])}')
-        self.assertEqual(response.status, 503)
-        self.assertIn(WRITES_MOVED, self.page.locator("#petkit-confirm").inner_text())
-        self.assertEqual(self.page.locator("#voice-hold").count(), 0)
-        self.shots("update-petkit-voice")
+                self.assertTrue(self.page.locator("#meal-list .pk-meal-row").first.is_visible())
+                self.assertTrue(self.page.locator("#schedule-note").inner_text().startswith("Times are "))
+                self.assertEqual(self.page.locator("#meal-list button").count(), 0)
+                self.shots(f"update-petkit-{role}-schedule")
+                if not admin:
+                    # Words, not substrings: the freshness stamp "Updated 10:11 AM" is fine.
+                    seen = self.page.locator("#petkit-app").inner_text()
+                    self.assertNotRegex(seen, r"(?i)\bhub\b|\bupdate\b", seen)
+                # A voice request from before the update can only say so.
+                response = self.page.goto(
+                    f'{self.live_server_url}{reverse("petkit_confirmation", args=[uuid.uuid4()])}')
+                self.assertEqual(response.status, 503)
+                page = self.page.locator("#petkit-confirm")
+                self.assertEqual(page.locator("h2").inner_text().strip(), "Not available")
+                self.assertEqual(page.locator("[role=alert]").inner_text().strip(), writes_note(admin))
+                self.assertEqual(page.locator("i.fa-triangle-exclamation").count(), 1)
+                self.assertEqual(page.locator("[data-bdh-hold]").count(), 0)
+                back = self.page.locator("#voice-cancel")
+                self.assertEqual(back.inner_text().strip(), "Back")
+                for width, height in ((1920, 1080), (390, 844)):
+                    self.page.set_viewport_size({"width": width, "height": height})
+                    box = back.bounding_box()
+                    self.assertGreaterEqual(box["height"], 48, width)
+                    self.assertGreaterEqual(box["width"], 48, width)
+                self.page.set_viewport_size({"width": 1920, "height": 1080})
+                if not admin:
+                    self.assertNotRegex(page.inner_text(), r"(?i)\bhub\b|\bupdate\b")
+                self.shots(f"update-petkit-{role}-voice")
         self.assertEqual(posts, [])
         self.assertEqual(self.errors, [])
-
     def shots(self, name):
         """Screenshots for UX review when PETKIT_SHOTS names a directory (desktop widths and a phone)."""
         out = os.environ.get("PETKIT_SHOTS")
@@ -636,10 +665,10 @@ class BrowserTests(StaticLiveServerTestCase):
         self.page.set_viewport_size(size)
 
 
-# 0.2.1 disables every write control ("Update PetKit"), so these 0.2.0 tests of holds, chips,
+# 0.2.1 renders no write controls, so these 0.2.0 tests of holds, chips,
 # cooldown labels, the voice hold and the schedule editor can't pass here;
-# test_0_2_1_says_update_petkit_everywhere_and_never_posts_a_write covers 0.2.1. 0.3.0 replaces them.
-WRITES_OFF = "0.2.1 turns every write control off; see test_0_2_1_says_update_petkit_everywhere"
+# test_0_2_1_has_no_write_controls_and_tells_each_role_why covers 0.2.1. 0.3.0 replaces them.
+WRITES_OFF = "0.2.1 renders no write controls; see test_0_2_1_has_no_write_controls_and_tells_each_role_why"
 for _name in (
     "test_kiosk_pill_text_sizes_cups_and_night_theme",
     "test_mouse_hold_feeds_once_and_short_or_slid_presses_do_not",

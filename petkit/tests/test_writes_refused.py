@@ -7,20 +7,22 @@ checking and sending drafts, a cooldown gate), as a rollback would leave them.
 """
 
 import asyncio
+import json
+import re
 import uuid
 from datetime import timedelta
 from unittest.mock import patch
 
 from bdh_sdk import ADMIN, GUEST
 from bdh_sdk.testing import FakeBroker
-from bdh_sdk.tools import ToolError
 from django.test import TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.html import escape
 from pypetkitapi.command import FeederCommand
 
 from petkit import assistant, cloud, service, views, worker
-from petkit.errors import WRITES_MOVED, WritesMoved
+from petkit.errors import NOT_AVAILABLE, WRITES_MOVED, WritesMoved, writes_note
 from petkit.models import ActionDraft, DeviceGate
 from petkit.plugin import spec
 
@@ -101,7 +103,7 @@ class WritesRefusedTests(TransactionTestCase):
                 self.assertEqual(response.status_code, 503)
                 self.assertEqual(response.json()["sent"], False)
                 self.assertEqual(response.json()["error"], WRITES_MOVED)
-                self.assertEqual(response.json()["reason"], "Update PetKit")
+                self.assertEqual(response.json()["reason"], NOT_AVAILABLE)
                 self.assertEqual(self.client.post(reverse("petkit_prepare"), {"portions": 1},
                                                   content_type="application/json").status_code, 503)
                 self.assertEqual(self.client.post(
@@ -110,21 +112,24 @@ class WritesRefusedTests(TransactionTestCase):
                 for draft in drafts:
                     page = self.client.get(reverse("petkit_confirmation", args=[draft.pk]))
                     self.assertEqual(page.status_code, 503)
-                    self.assertContains(page, WRITES_MOVED, status_code=503)
+                    self.assertContains(page, escape(writes_note(admin)), status_code=503)
                     self.assertNotContains(page, "data-bdh-hold", status_code=503)
                     sent = self.client.post(reverse("petkit_confirm", args=[draft.pk]), {},
                                             content_type="application/json")
                     self.assertEqual(sent.status_code, 503)
                     self.assertEqual(sent.json()["sent"], False)
                 status = self.client.get(reverse("petkit_feed_status")).json()
-                self.assertEqual((status["ready"], status["reason"]), (False, "Update PetKit"))
+                self.assertEqual((status["ready"], status["reason"]), (False, NOT_AVAILABLE))
                 state = self.client.get(reverse("petkit_state")).json()
-                self.assertEqual(state["writes_moved"], WRITES_MOVED)
+                self.assertEqual(state["writes_moved"], writes_note(admin))
         for mode in (ADMIN, GUEST):
             with self.subTest(mode=mode):
-                self.assertNotIn("prepare_feed", [tool.id for tool in assistant.tools(mode)])
-                with self.assertRaises(ToolError):
-                    assistant.run_tool("prepare_feed", {"portions": 1}, mode=mode)
+                # Voice feeding only says it isn't available: nothing prepared, shown or sent.
+                self.assertIn("prepare_feed", [tool.id for tool in assistant.tools(mode)])
+                said = assistant.run_tool("prepare_feed", {"portions": 1}, mode=mode)
+                self.assertEqual(said.answer, WRITES_MOVED)
+                self.assertFalse(said.show)
+                self.assertEqual(ActionDraft.objects.filter(state="draft").count(), drafts.count())
                 calls = (
                     lambda mode=mode: service.feed_now(1, mode, "a", intent=str(uuid.uuid4()), scope=service.feed_scope()),
                     lambda mode=mode: service.prepare_feed(1, mode),
@@ -165,6 +170,46 @@ class WritesRefusedTests(TransactionTestCase):
             with self.assertRaises(WritesMoved):
                 asyncio.run(client.send_api_request(123, command, {"amount": 10}))
         self.assertNothingWritten()
+
+    def test_a_guest_never_hears_of_the_hub_or_an_update(self):
+        """Everything a guest can get from 0.2.1 (page, state, API errors, voice) is guest-safe."""
+        drafts = self.old_rows()
+        texts = []
+        with patch.object(views, "is_admin", return_value=False):
+            texts.append(self.client.get(reverse("petkit_index")).content.decode())
+            texts.append(self.client.get(reverse("petkit_state")).content.decode())
+            texts.append(self.client.get(reverse("petkit_feed_status")).content.decode())
+            texts.append(self.client.post(reverse("petkit_feed"), {"intent": str(uuid.uuid4()), "portions": 1,
+                                          "scope": service.feed_scope()}, content_type="application/json")
+                         .content.decode())
+            texts.append(self.client.post(reverse("petkit_prepare"), {"portions": 1},
+                                          content_type="application/json").content.decode())
+            for draft in drafts:
+                texts.append(self.client.get(reverse("petkit_confirmation", args=[draft.pk])).content.decode())
+        texts.append(assistant.run_tool("prepare_feed", {}, mode=GUEST).answer)
+        def strings(value):
+            if isinstance(value, dict):
+                return [s for v in value.values() for s in strings(v)]
+            if isinstance(value, list):
+                return [s for v in value for s in strings(v)]
+            return [value] if isinstance(value, str) else []
+
+        for text in texts:
+            if text.lstrip().startswith("{"):
+                # JSON: keys such as "updated_at" are never shown; every string value might be.
+                text = "\n".join(strings(json.loads(text)))
+            # Page markup has "hub" in class names and SDK script URLs; check the words people read.
+            words = re.sub(r"<[^>]+>", " ", re.sub(r"(?s)<(script|style)\b.*?</\1>", " ", text))
+            # The one standing exception: the History filter labels who asked for a feed ("Hub requests"
+            # vs "PETKIT records"). It names a record source, not a place to go or a thing to update.
+            words = words.replace("Hub requests", "")
+            self.assertNotRegex(words, r"(?i)\bhub\b|\bupdate\b", words[:300])
+        self.assertNothingWritten()
+
+    def test_an_admin_is_told_where_feeding_went(self):
+        with patch.object(views, "is_admin", return_value=True):
+            state = self.client.get(reverse("petkit_state")).json()
+        self.assertEqual(state["writes_moved"], "Feeding moved to the hub. Update PetKit in Settings \u2192 Apps.")
 
     def test_the_double_does_record_a_write(self):
         """Negative control: the double sees a write when one is attempted."""

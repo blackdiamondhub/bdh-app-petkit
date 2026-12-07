@@ -15,7 +15,7 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST
 
 from . import domain, service, worker
-from .errors import WRITES_MOVED
+from .errors import writes_note
 
 
 def _mode(request):
@@ -111,7 +111,7 @@ def state(request):
         twelve = domain.twelve_hour()
         return JsonResponse({
             **current, "device": dated(current["device"], twelve), "clock_24h": not twelve,
-            "can_control": service.can_control(mode), "writes_moved": WRITES_MOVED,
+            "can_control": service.can_control(mode), "writes_moved": writes_note(mode == ADMIN),
             "is_admin": mode == ADMIN, "actions": service.recent_actions(),
             "feed": service.feed_state(current["device"]), "night": is_night(), "hub_zone": hub_zone(),
         })
@@ -182,7 +182,7 @@ def _draft_response(draft):
 @never_cache
 def confirmation(request, draft_id):
     """0.2.1: feeding moved to the hub, so an old voice request can only say so."""
-    return _page(request, "petkit/confirm.html", {"error": WRITES_MOVED}, status=503)
+    return _page(request, "petkit/confirm.html", {"error": writes_note(_mode(request) == ADMIN)}, status=503)
 
 
 @require_POST

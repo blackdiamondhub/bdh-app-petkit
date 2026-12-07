@@ -12,7 +12,7 @@
     <p class="pk-eyebrow">From the voice assistant</p>
     {% if error %}
     <h2>Not available</h2>
-    <p class="pk-amount" role="alert">{{ error }}</p>
+    <p class="pk-amount pk-note-line" role="alert"><i class="fa-solid fa-triangle-exclamation pk-note-icon" aria-hidden="true"></i><span>{{ error }}</span></p>
     {% elif portions %}
     <h2>Feed {{ portions }} portion{{ portions|pluralize }}?</h2>
     <p class="pk-amount">{{ cups|default:"" }}{% if cups and model %} &middot; {% endif %}{{ model }}</p>

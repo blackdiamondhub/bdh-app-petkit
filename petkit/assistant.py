@@ -1,9 +1,11 @@
 from bdh_sdk import ALL_MODES
-from bdh_sdk.tools import Tool, ToolError, validate_args
+from bdh_sdk.tools import Tool, ToolError, ToolResult, validate_args
 
 from . import domain, service, worker
+from .errors import WRITES_MOVED
 
-# 0.2.1: feeding moved to the hub, so voice has no feed tool here (errors.WritesMoved).
+# 0.2.1: feeding moved to the hub. The feed tool only says it isn't available: it never prepares,
+# shows or sends anything, and its reply never mentions the hub (guests hear it too).
 
 
 def tools(mode=None):
@@ -17,6 +19,12 @@ def tools(mode=None):
         Tool("feeding_history", "Feeding history",
              "Read recent cloud feeding records and unconfirmed hub requests. Never infer eating.",
              modes=ALL_MODES, readonly=True),
+        Tool("prepare_feed", "Feed the pet",
+             "Feeding isn't available in this version. Reply exactly with the answer; never offer "
+             "another way to feed or say the pet was fed.",
+             params={"properties": {"portions": {"type": "integer", "minimum": 1, "maximum": 5}},
+                     "required": []},
+             modes=ALL_MODES, readonly=True),
     ]
 
 
@@ -25,6 +33,8 @@ def run_tool(tool_id, args, mode=None):
     if tool is None or mode not in tool.modes:
         raise ToolError("This tool is not available in your current mode.")
     args = validate_args(tool.params, args)
+    if tool_id == "prepare_feed":
+        return ToolResult(answer=WRITES_MOVED)
     try:
         worker.refresh(10)
         current = service.snapshot()

@@ -765,7 +765,8 @@ class AppTests(TransactionTestCase):
 class PageGuardTests(SimpleTestCase):
     """Guards for the class of bug, not one instance of it."""
     root = Path(__file__).resolve().parent.parent
-    allowed = frozenset({"bdh-hold", "lbl", "sub", "visually-hidden"})
+    # Font Awesome glyph classes come from the runtime's FA sheet; Bootstrap doesn't style them.
+    allowed = frozenset({"bdh-hold", "lbl", "sub", "visually-hidden", "fa-solid", "fa-triangle-exclamation"})
 
     def sources(self):
         return {path.name: path.read_text() for path in (

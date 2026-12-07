@@ -6,8 +6,7 @@
 <link rel="stylesheet" href="{% static 'petkit/app.css' %}">
 {% endblock %}
 {% block content %}
-<main class="pk" id="petkit-app" data-state-url="{% url 'petkit_state' %}"
-      data-feed-url="{% url 'petkit_feed' %}" data-plan-url="{% url 'petkit_prepare_plan' %}">
+<main class="pk" id="petkit-app" data-state-url="{% url 'petkit_state' %}">
   <h1 class="visually-hidden">PETKIT</h1>
   <div class="pk-top"><span class="pk-muted" id="sync-label" role="status">Loading</span>
     <button class="pk-text-button" id="refresh" type="button">Refresh</button></div>
@@ -30,13 +29,7 @@
           <div><span>Desiccant</span><b id="desiccant">Unknown</b></div>
           <div id="today-fact" hidden><span>Today</span><b id="today-meals"></b></div>
         </div>
-        <section class="pk-feed" aria-labelledby="feed-heading">
-          <div class="pk-feed-head"><h3 id="feed-heading">Feed now</h3><span class="pk-muted" id="portion-cups"></span></div>
-          <div class="pk-chips" id="chips" role="radiogroup" aria-labelledby="feed-heading">
-            {% for count in "12345" %}<button type="button" class="pk-chip" role="radio" aria-checked="false" tabindex="-1" data-portions="{{ count }}" disabled><b>{{ count }}</b><small></small></button>{% endfor %}
-          </div>
-          <button type="button" id="feed-hold" class="bdh-hold" data-bdh-hold data-hold-pending="Sending" disabled><span class="lbl">Loading</span></button>
-        </section>
+        {# 0.2.1: no Feed now block; feeding moved to the hub (errors.WRITES_MOVED_*). #}
       </article>
       <div class="pk-stack">
         <article class="pk-card pk-next"><p class="pk-eyebrow">Next meal</p><p class="pk-meal-time" id="next-time">--:--</p>
@@ -49,8 +42,7 @@
       <div class="pk-row pk-toolbar"><label>Day <select id="schedule-day" aria-label="Schedule weekday">
         <option value="1">Sunday</option><option value="2">Monday</option><option value="3">Tuesday</option>
         <option value="4">Wednesday</option><option value="5">Thursday</option><option value="6">Friday</option><option value="7">Saturday</option>
-      </select></label><div class="pk-actions"><button type="button" class="pk-button pk-secondary" id="pause-day" disabled>Pause day</button>
-        <button type="button" class="pk-button" id="add-meal" disabled>Add meal</button></div></div>
+      </select></label></div>
       <p class="pk-muted" id="schedule-note"></p>
       <div id="meal-list"></div>
     </div>
@@ -59,18 +51,6 @@
     <article class="pk-card"><h3>PETKIT records</h3><div id="record-list"></div></article>
     <article class="pk-card pk-requests"><h3>Hub requests</h3><div id="request-list"></div></article>
   </section>
-  <dialog id="meal-dialog" aria-labelledby="meal-title">
-    <form id="meal-form"><h2 id="meal-title">Add a meal</h2><p class="pk-muted" id="meal-day-label"></p>
-      <label class="pk-field">Name<input id="meal-name" maxlength="32" required value="Meal"></label>
-      <label class="pk-field">Time<input id="meal-clock" type="time" required value="08:00"></label>
-      <label class="pk-field">Amount<select id="meal-portions" aria-label="Meal amount">{% for count in "12345" %}<option value="{{ count }}">{{ count }}</option>{% endfor %}</select></label>
-      <div class="pk-actions"><button class="pk-button pk-secondary" type="button" data-close>Cancel</button><button class="pk-button" type="submit">Review change</button></div>
-    </form>
-  </dialog>
-  <dialog id="review-dialog" aria-labelledby="review-title">
-    <h2 id="review-title">Save this change?</h2><p id="review-summary"></p>
-    <div class="pk-actions"><button class="pk-button pk-secondary" type="button" data-close>Cancel</button><button class="pk-button" id="send-confirm" type="button">Save</button></div>
-  </dialog>
   <form hidden>{% csrf_token %}</form>
 </main>
 <script src="{% static 'petkit/app.js' %}" defer></script>

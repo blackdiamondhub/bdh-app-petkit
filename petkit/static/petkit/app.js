@@ -4,13 +4,29 @@
   // are feature-tested so an older WebView degrades instead of throwing.
   const $ = (id) => document.getElementById(id);
   const csrf = () => document.querySelector("[name=csrfmiddlewaretoken]").value;
-  const message = (id, text) => { $(id).textContent = text; $(id).hidden = !text; };
+  // The amber notice leads with the warning icon, like every amber note; the result line doesn't.
+  const message = (id, text) => {
+    const box = $(id);
+    clear(box);
+    if (text && id === "notice") {
+      const icon = document.createElement("i");
+      icon.className = "fa-solid fa-triangle-exclamation pk-note-icon";
+      icon.setAttribute("aria-hidden", "true");
+      const words = document.createElement("span");
+      words.textContent = text;
+      box.append(icon, words);
+    } else box.textContent = text;
+    box.hidden = !text;
+  };
   const portionsText = (count) => `${count} portion${count === 1 ? "" : "s"}`;
   const clock = (seconds) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   const RESULTS = ["ok", "maybe", "err"];
   const hasHold = () => Boolean(window.bdh && window.bdh.hold);
   const WARN_ICON = '<svg class="pk-warn" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 21h20L12 3z" fill="currentColor"/><path d="M12 10v5M12 18v.01" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/></svg>';
   function clear(element) { while (element.firstChild) element.removeChild(element.firstChild); }
+  // 0.2.1 renders no write controls at all (no Feed now block, no Pause day / Add meal, no editors):
+  // feeding moved to the hub. Everything below that wires them up only runs when they exist.
+  const on = (id, type, handler) => { const el = $(id); if (el) el.addEventListener(type, handler); };
   function cancelHold(element) { if (hasHold() && window.bdh.hold.cancel) window.bdh.hold.cancel(element); }
 
   // A fresh id for each completed hold; the server sends at most once per id.
@@ -204,7 +220,6 @@
   function blocked() {
     if (!hasHold()) return "Not ready";
     if (!latest) return loading ? "Loading" : "Not ready";
-    if (latest.writes_moved) return "Update PetKit";
     if (!latest.can_control) return "Admins only";
     const left = cooldownLeft();
     if (left > 0) return `Next feed ${clock(left)}`;
@@ -217,6 +232,7 @@
     return null;
   }
   function renderFeed() {
+    if (!hold) return;
     let state = hold.dataset.hold || "idle";
     const device = latest && latest.device;
     const usable = Boolean(latest && !latest.writes_moved && latest.can_control && device && device.supported);
@@ -255,12 +271,14 @@
     });
   });
   // A press while a result shows but feeding isn't possible yet: show why instead.
-  hold.addEventListener("bdh:holdstart", (event) => {
-    if (!blocked()) return;
-    event.preventDefault();
-    if (RESULTS.includes(hold.dataset.hold)) { window.bdh.hold.state(hold, "idle"); renderFeed(); }
-  });
-  hold.addEventListener("bdh:holdcancel", renderFeed);
+  if (hold) {
+    hold.addEventListener("bdh:holdstart", (event) => {
+      if (!blocked()) return;
+      event.preventDefault();
+      if (RESULTS.includes(hold.dataset.hold)) { window.bdh.hold.state(hold, "idle"); renderFeed(); }
+    });
+    hold.addEventListener("bdh:holdcancel", renderFeed);
+  }
 
   function canEdit() {
     return Boolean(latest && !latest.writes_moved && latest.is_admin && !latest.stale && !latest.error &&
@@ -270,14 +288,16 @@
     const device = latest && latest.device;
     // Each editor amount in the same words as the feed chips ("2 portions · 0.2 cup").
     ((device && device.amount_choices) || []).forEach((choice) => {
-      const option = $("meal-portions").querySelector(`option[value="${choice.portions}"]`);
+      const option = $("meal-portions") && $("meal-portions").querySelector(`option[value="${choice.portions}"]`);
       if (option) option.textContent = choice.label;
     });
-    const editable = canEdit();
-    $("add-meal").disabled = !editable;
-    $("pause-day").disabled = !editable;
+    const editable = canEdit() && Boolean($("add-meal"));
+    if ($("add-meal")) $("add-meal").disabled = !editable;
     const dayState = device && device.plan_days.find((entry) => entry.day === day());
-    $("pause-day").textContent = dayState && dayState.paused ? "Resume day" : "Pause day";
+    if ($("pause-day")) {
+      $("pause-day").disabled = !editable;
+      $("pause-day").textContent = dayState && dayState.paused ? "Resume day" : "Pause day";
+    }
     $("schedule-note").textContent = !device ? "No schedule from PETKIT yet." :
       `Times are ${device.zone_label}${dayState && dayState.paused ? " · Paused" : ""}`;
     const list = $("meal-list");
@@ -389,8 +409,8 @@
       if (mine > shown) {
         shown = mine;
         latest = null;
-        $("add-meal").disabled = true;
-        $("pause-day").disabled = true;
+        if ($("add-meal")) $("add-meal").disabled = true;
+        if ($("pause-day")) $("pause-day").disabled = true;
         clear($("meal-list"));
         $("meal-list").appendChild(node("p", "Schedule unavailable.", "pk-note"));
         $("online").dataset.online = "unknown";
@@ -452,14 +472,14 @@
       selectTab(tabs[next]); tabs[next].focus();
     });
   });
-  $("meal-form").addEventListener("submit", (event) => {
+  on("meal-form", "submit", (event) => {
     event.preventDefault();
     const change = { operation: originalSeconds === null ? "add" : "edit", day: day(),
       time: $("meal-clock").value, name: $("meal-name").value, portions: Number($("meal-portions").value) };
     if (originalSeconds !== null) change.original_seconds = originalSeconds;
     preparePlan(change, "meal-dialog");
   });
-  $("send-confirm").addEventListener("click", async () => {
+  on("send-confirm", "click", async () => {
     if (!draft) return;
     const pending = draft;
     draft = null;
@@ -470,8 +490,8 @@
     $("review-dialog").close();
     refresh();
   });
-  $("add-meal").addEventListener("click", () => openMeal());
-  $("pause-day").addEventListener("click", () => {
+  on("add-meal", "click", () => openMeal());
+  on("pause-day", "click", () => {
     const current = latest.device.plan_days.find((entry) => entry.day === day());
     preparePlan({ operation: "pause", day: day(), paused: !current.paused });
   });
@@ -479,7 +499,7 @@
   $("refresh").addEventListener("click", refresh);
   // The SDK's scripts load after this one (end of <body>).
   document.addEventListener("DOMContentLoaded", () => {
-    if (hasHold()) {
+    if (hasHold() && hold) {
       window.bdh.hold(hold, async () => {
         // What the screen showed when the hold completed: amount, account and feeder.
         const count = chosen;
