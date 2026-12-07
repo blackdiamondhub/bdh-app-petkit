@@ -200,11 +200,15 @@ class WritesRefusedTests(TransactionTestCase):
                 text = "\n".join(strings(json.loads(text)))
             # Page markup has "hub" in class names and SDK script URLs; check the words people read.
             words = re.sub(r"<[^>]+>", " ", re.sub(r"(?s)<(script|style)\b.*?</\1>", " ", text))
-            # The one standing exception: the History filter labels who asked for a feed ("Hub requests"
-            # vs "PETKIT records"). It names a record source, not a place to go or a thing to update.
-            words = words.replace("Hub requests", "")
             self.assertNotRegex(words, r"(?i)\bhub\b|\bupdate\b", words[:300])
         self.assertNothingWritten()
+
+    def test_the_history_source_label_is_the_same_for_every_role(self):
+        for admin in (True, False):
+            with self.subTest(admin=admin), patch.object(views, "is_admin", return_value=admin):
+                page = self.client.get(reverse("petkit_index"))
+                self.assertContains(page, "<h3>Requested here</h3>", html=False)
+                self.assertNotContains(page, "Hub requests")
 
     def test_an_admin_is_told_where_feeding_went(self):
         with patch.object(views, "is_admin", return_value=True):
