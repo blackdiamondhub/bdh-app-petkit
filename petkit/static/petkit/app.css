@@ -195,6 +195,7 @@ body.petkit-page { background: var(--cp-bg); color: var(--cp-text); font-size: 1
 .pk-result[data-tone="good"] strong, .pk-result[data-tone="good"] .pk-ricon { color: var(--cp-success); }
 .pk-result[data-tone="warn"] strong, .pk-result[data-tone="warn"] .pk-ricon { color: var(--cp-warning); }
 .pk-result[data-tone="bad"] strong, .pk-result[data-tone="bad"] .pk-ricon { color: var(--cp-danger); }
+.pk-result[data-tone="neutral"] strong, .pk-result[data-tone="neutral"] .pk-ricon { color: var(--cp-text-muted); }
 #schedule-result { margin: 0 0 8px; }
 /* Why the feed button is dimmed: an amber line above it. */
 .pk-why { display: flex; align-items: center; margin: 0 0 12px; padding: 12px 16px; border-radius: 12px;

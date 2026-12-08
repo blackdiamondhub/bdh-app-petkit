@@ -168,6 +168,23 @@ class CommandStatusTests(PageCase):
         self.assertEqual(views.context({"name": "x" * 99, "when": "a\nb", "amount": "\x00"}),
                          {"name": "x" * 32, "when": "a b"})
 
+    def test_a_state_the_app_cant_read_tells_a_guest_only_that_feeding_isnt_available(self):
+        reason = "The hub cannot verify PetKit settings."
+        with mock.patch.object(reads, "refresh", side_effect=reads.AppError(reason)):
+            for admin, expected in ((True, reason), (False, "Feeding isn't available here right now.")):
+                self.admin = admin
+                with self.subTest(admin=admin):
+                    response = Client().get(reverse("petkit_state"))
+                    self.assertEqual(response.status_code, 503)
+                    self.assertEqual(response.json(), {"error": expected})
+
+    def test_the_page_carries_the_hubs_not_confirmed_lines_for_every_command(self):
+        page = Client().get(reverse("petkit_index")).content.decode()
+        table = json.loads(re.search(r'<script id="pk-unconfirmed" type="application/json">(.*?)</script>',
+                                     page, re.DOTALL).group(1))
+        self.assertEqual(table, {kind or "": text for kind, text in views.UNCONFIRMED.items()})
+        self.assertEqual(table["feed"], "The feeder didn't report back. Check the bowl before feeding again.")
+
     def test_unknown_and_unavailable(self):
         self.prime()
         self.assertEqual(Client().get(reverse("petkit_command_status", args=["nope"])).status_code, 404)
@@ -254,6 +271,43 @@ class ResultWordsTests(SimpleTestCase):
         self.assertEqual(say("resume", "observed"), ("Resumed", "Sunday's meals are back on."))
         self.assertEqual(say("resume", "timed_out"),
                          ("Not confirmed", "Sunday may still be paused. Refresh to check."))
+        # The feeder couldn't do it: the command's own red word, one detail line for all.
+        for kind, word in (("feed", "Not fed"), ("meal_save", "Not saved"), ("meal_remove", "Not removed"),
+                           ("pause", "Not paused"), ("resume", "Not resumed")):
+            with self.subTest(kind=kind):
+                text = views.result(_res("failed", "not_applied"), kind, 1, CTX)["text"]
+                self.assertEqual((text["tone"], text["words"], text["detail"]),
+                                 ("bad", word, "The feeder couldn't do it. Try again."))
+                text = views.result(_res("failed", "superseded"), kind, 1, CTX)["text"]
+                self.assertEqual((text["tone"], text["words"], text["detail"]),
+                                 ("neutral", "Replaced", "A newer request took its place."))
+        # Too soon / over the limit with no time known: the fallback (the page puts the time in).
+        self.assertEqual(say("feed", "refused", "rate_limited"),
+                         ("Not sent", "Too soon after the last feed. Try again in a moment."))
+        self.assertEqual(say("feed", "refused", "cap_reached"), ("Not sent", "Feeding limit reached. Try again later."))
+
+    def test_a_policy_refusal_tells_only_an_admin_where_to_look(self):
+        from bdh_sdk import appliances as ap
+
+        guest = "Not allowed from here."
+        admin = "Not allowed from here. Check PetKit's permissions in Settings → Apps → PetKit."
+        reasons = [r for r in views.NOT_ALLOWED if r in ap.POLICY_REASONS + ap.LINK_REASONS]
+        self.assertTrue(reasons)
+        for reason in reasons:
+            for kind in (*views.KINDS, None):
+                with self.subTest(reason=reason, kind=kind):
+                    for is_admin, detail in ((False, guest), (True, admin)):
+                        text = views.result(_res("refused", reason), kind, 1, CTX, admin=is_admin)["text"]
+                        self.assertEqual((text["tone"], text["words"], text["detail"]), ("bad", "Not sent", detail))
+        # Through the view, by role.
+        self.assertEqual(views.NOT_ALLOWED_ADMIN, admin)
+
+    def test_only_a_policy_refusal_names_settings_and_only_to_an_admin(self):
+        for kind, state, reason, res in self.combos():
+            with self.subTest(kind=kind, state=state, reason=reason):
+                full = " ".join(views.result(res, kind, 1, CTX, admin=True)["text"].values())
+                self.assertEqual("Settings" in full, state == "refused" and reason in views.NOT_ALLOWED)
+                self.assertNotIn("connector", full.lower())
 
     def test_each_command_reads_differently_from_feeding(self):
         """The class of bug: a schedule change worded as a feed ("Fed", "Check the bowl")."""

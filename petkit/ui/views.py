@@ -44,7 +44,10 @@ def is_night(now=None):
 @require_GET
 @never_cache
 def index(request):
-    return render(request, "petkit/index.html", {"night": is_night()})
+    # The page words a result itself when the hub can't (the sheet timed out, or it stopped asking):
+    # it gets the same not-confirmed lines as the hub's answers, from here.
+    unconfirmed = {kind or "": text for kind, text in UNCONFIRMED.items()}
+    return render(request, "petkit/index.html", {"night": is_night(), "unconfirmed": unconfirmed})
 
 
 def dated(device, twelve, now=None):
@@ -76,12 +79,19 @@ NOT_SENT_DETAIL = {
     "offline": "The feeder is offline.",
     "busy": "The feeder is busy. Try again in a moment.",
 }
+# The fallback when the time isn't known; the page puts the time in when it is.
 FEED_NOT_SENT_DETAIL = {
     "rate_limited": "Too soon after the last feed. Try again in a moment.",
     "cap_reached": "Feeding limit reached. Try again later.",
 }
 NOT_ALLOWED = ("not_granted", "guest_not_allowed", "not_shared", "needs_ticket", "bad_ticket", "needs_screen",
                "control_not_approved", "writes_disabled")
+NOT_ALLOWED_DETAIL = "Not allowed from here."
+NOT_ALLOWED_ADMIN = f"{NOT_ALLOWED_DETAIL} Check PetKit's permissions in {reads.cloud.SETTINGS}."
+NOT_DONE_DETAIL = "The feeder couldn't do it. Try again."
+REPLACED = ("neutral", "Replaced", "A newer request took its place.")
+# The state notice when the page can't be read at all.
+GUEST_UNAVAILABLE = "Feeding isn't available here right now."
 # Bold word while it's on its way ("Sending…"), once seen, and when the feeder didn't take it.
 PENDING = {"feed": "Sending…", "meal_save": "Saving…", "meal_remove": "Removing…",
            "pause": "Pausing {day}…", "resume": "Resuming {day}…", None: "Sending…"}
@@ -128,19 +138,20 @@ def _seen(kind, portions, ctx):
     return ""
 
 
-def _not_sent(kind, reason):
+def _not_sent(kind, reason, admin):
     if reason in NOT_SENT_DETAIL:
         return NOT_SENT_DETAIL[reason]
     if kind == "feed" and reason in FEED_NOT_SENT_DETAIL:
         return FEED_NOT_SENT_DETAIL[reason]
     if reason in NOT_ALLOWED:
-        return "Not allowed from here."
+        # Only an admin can change what's allowed, so only an admin is told where.
+        return NOT_ALLOWED_ADMIN if admin else NOT_ALLOWED_DETAIL
     return "Try again."
 
 
-def words(kind, state, reason, portions=None, ctx=None):
+def words(kind, state, reason, portions=None, ctx=None, admin=False):
     """``{tone, words, detail}`` for a command of ``kind`` in ``state``. Tone: pending (neutral, a
-    spinner), good (green), warn (amber), bad (red) or neutral."""
+    spinner), good (green), warn (amber), bad (red) or neutral (grey)."""
     kind = kind if kind in KINDS else None
     ctx = ctx or {}
     day = ctx.get("day")
@@ -154,18 +165,18 @@ def words(kind, state, reason, portions=None, ctx=None):
     elif state == "timed_out":
         text = ("warn", "Not confirmed", UNCONFIRMED[kind].format(**fill))
     elif state == "refused":
-        text = ("bad", NOT_SENT, _not_sent(kind, reason))
+        text = ("bad", NOT_SENT, _not_sent(kind, reason, admin))
     elif state == "failed" and reason == "superseded":
         # A newer request took its place: nothing went wrong.
-        text = ("neutral", "Replaced", "A newer request took its place.")
+        text = REPLACED
     else:
-        text = ("bad", NOT_DONE[kind], "The feeder didn't take it. Try again.")
+        text = ("bad", NOT_DONE[kind], NOT_DONE_DETAIL)
     return dict(zip(("tone", "words", "detail"), text, strict=True))
 
 
-def result(res, kind=None, portions=None, ctx=None):
+def result(res, kind=None, portions=None, ctx=None, admin=False):
     """A :class:`~bdh_sdk.appliances.CommandResult` and the words the page shows for it."""
-    return {**res.to_dict(), "final": res.final, "text": words(kind, res.state, res.reason, portions, ctx)}
+    return {**res.to_dict(), "final": res.final, "text": words(kind, res.state, res.reason, portions, ctx, admin)}
 
 
 def _hub(key):
@@ -183,11 +194,13 @@ def _hub(key):
 @require_GET
 @never_cache
 def state(request):
+    admin = is_admin(request)
     try:
         reads.refresh(5)
         current = reads.status()
     except reads.AppError as exc:
-        return JsonResponse({"error": str(exc)}, status=503)
+        # The specific reason is for an admin; a guest only learns that feeding isn't available.
+        return JsonResponse({"error": str(exc) if admin else GUEST_UNAVAILABLE}, status=503)
     twelve = reads.domain.twelve_hour()
     feeders = []
     for device in current["feeders"]:
@@ -205,7 +218,6 @@ def state(request):
         default = str(reads.config.setting("device_id", "") or "")
     except reads.AppError:
         default = ""
-    admin = is_admin(request)
     return JsonResponse({
         "account": current["account"], "feeders": feeders, "default": default,
         "now": time.time(), "updated_at": current["updated_at"], "stale": current["stale"],
@@ -246,4 +258,4 @@ def command_status(request, command_id):
     kind = request.GET.get("kind")
     return JsonResponse(result(res, kind if kind in KINDS else None,
                                int(portions) if portions in ("1", "2", "3", "4", "5") else None,
-                               context(request.GET)))
+                               context(request.GET), is_admin(request)))

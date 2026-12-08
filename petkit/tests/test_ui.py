@@ -388,7 +388,8 @@ class BrowserTests(StaticLiveServerTestCase):
         self.page.wait_for_function("document.getElementById('online-text').textContent === 'Offline'")
         self.page.wait_for_timeout(2000)  # the refresh after the answer keeps it
         self.assertEqual(self.page.locator("#online-text").inner_text(), "Offline")
-        self.assertEqual(self.why(), "The feeder is offline.")
+        # The result already says why; the amber line doesn't repeat it (it's back once the result clears).
+        self.assertIsNone(self.why())
         self.assertTrue(self.page.locator("#feed-go").is_disabled())
 
     def test_the_hubs_too_soon_and_limit_answers_read_as_not_sent(self):
@@ -409,6 +410,140 @@ class BrowserTests(StaticLiveServerTestCase):
         self.page.click("#feed-go")
         self.page.wait_for_function(SHOWS, arg=["#result", "Try again."])
         self.assertEqual(self.line("#result"), "Not sent Try again.")
+        # The sheet gave up waiting: the same words as a feed the hub couldn't confirm.
+        self.page.evaluate("() => { window.__reject = { code: 'timeout' }; }")
+        self.page.click("#feed-go")
+        self.page.wait_for_function("document.getElementById('result').dataset.tone === 'warn'")
+        self.assertEqual(self.line("#result"),
+                         "Not confirmed The feeder didn't report back. Check the bowl before feeding again.")
+
+    def test_the_amber_line_doesnt_repeat_the_reason_a_result_gives_and_comes_back_when_it_clears(self):
+        line = {"offline": "The feeder is offline.", "busy": "The feeder is feeding now.",
+                "too_soon": r"Next feed in [01]:[0-5]\d\.", "limit": r"Feeding limit reached\. Try again at \d{1,2}:\d\d [AP]M\."}
+        said = {"offline": "Not sent The feeder is offline.", "busy": "Not sent The feeder is busy. Try again in a moment.",
+                "too_soon": r"Not sent Too soon after the last feed\. Try again in 1:[0-3]\d\.",
+                "limit": r"Not sent Feeding limit reached\. Try again at \d{1,2}:\d\d [AP]M\."}
+        answer = {"offline": ("refused", "offline"), "busy": ("refused", "busy"),
+                  "too_soon": ("refused", "rate_limited"), "limit": ("refused", "cap_reached")}
+        self.prime()
+        self.answer()
+        for cause in ("offline", "busy", "too_soon", "limit"):
+            with self.subTest(cause=cause):
+                self.states.clear()
+                self.page = self.new_page(1920, 1080)
+                after = {"on": False}
+
+                def change(body, cause=cause, after=after):
+                    for device in body["feeders"]:
+                        device["feed"]["cooldown_seconds"] = 0
+                        if not after["on"]:
+                            continue
+                        if cause == "busy":
+                            device["feeding"] = True
+                        elif cause == "too_soon":
+                            device["next_feed_at"] = body["now"] + 61
+                        elif cause == "limit":
+                            device["next_feed_at"] = body["now"] + 3000
+                self.rewrite(change)
+                self.page.clock.install()
+                self.open(shell=True)
+                self.page.click("#feed-go")
+                self.shows("#result", "Sending…")
+                after["on"] = True
+                self.states["cmd-1"] = answer[cause]
+                self.page.wait_for_function("document.getElementById('result').dataset.tone === 'bad'")
+                self.page.wait_for_timeout(500)
+                self.assertRegex(self.line("#result"), f"^{said[cause]}$")
+                self.assertIsNone(self.why())
+                self.assertTrue(self.page.locator("#feed-go").is_disabled())
+                self.page.clock.fast_forward(11000)
+                self.page.wait_for_function("document.getElementById('result').hidden")
+                self.page.wait_for_function("!document.getElementById('feed-why').hidden")
+                self.assertRegex(self.why(), f"^{line[cause]}$")
+
+    def test_when_the_page_stops_asking_it_says_not_confirmed_gives_the_controls_back_and_sends_nothing(self):
+        self.prime()
+        self.answer()
+        cases = (("feed", "#feed-go", "#result",
+                  "Not confirmed The feeder didn't report back. Check the bowl before feeding again."),
+                 ("pause", "#pause-day", "#schedule-result", "Not confirmed Sunday may not be paused. Refresh to check."))
+        for kind, control, slot, expected in cases:
+            with self.subTest(kind=kind):
+                self.states.clear()
+                self.page = self.new_page(1920, 1080)
+                self.rewrite(self.ready())
+                posts = []
+                self.page.on("request", lambda req, posts=posts: posts.append(req.url) if req.method != "GET" else None)
+                self.page.clock.install()
+                self.open(shell=True, tab=None if kind == "feed" else "schedule")
+                if kind == "pause":
+                    self.page.select_option("#schedule-day", "1")
+                self.page.click(control)
+                self.page.wait_for_function(SHOWS, arg=[slot, "…"])
+                # The hub never gives a final answer: step the clock through every poll.
+                for _ in range(200):
+                    if self.page.locator(slot).get_attribute("data-tone") == "warn":
+                        break
+                    self.page.clock.fast_forward(5000)
+                    self.page.wait_for_timeout(40)
+                self.page.wait_for_timeout(300)
+                self.assertEqual(self.line(slot), expected)
+                self.assertEqual(self.page.locator(f"{slot} .fa-triangle-exclamation").count(), 1)
+                self.page.wait_for_function(f"!document.querySelector('{control}').disabled")
+                self.assertNotEqual(self.page.locator(control).get_attribute("aria-busy"), "true")
+                self.assertEqual(self.page.evaluate("window.__asked.length"), 1)
+                self.assertEqual(posts, [])
+
+    def test_a_removed_meal_leaves_the_list_only_once_its_removal_is_seen(self):
+        self.prime()
+        self.answer()
+        gone = {"on": False}
+
+        def change(body):
+            for device in body["feeders"]:
+                device["feed"]["cooldown_seconds"] = 0
+                if gone["on"]:
+                    device["schedule"] = device["schedule"][1:]
+        self.rewrite(change)
+        self.open(shell=True, tab="schedule")
+        for number in range(1, 8):
+            self.page.select_option("#schedule-day", str(number))
+            if self.page.locator(".pk-meal-row").count():
+                break
+        rows = self.page.locator(".pk-meal-row").count()
+        first = self.page.locator(".pk-meal-row").first.text_content()
+        self.page.locator(".pk-meal-row").first.get_by_role("button", name="Remove").click()
+        self.shows("#schedule-result", "Removing…")
+        # The feeder's status already lacks it, but nothing has been seen for this request yet.
+        gone["on"] = True
+        self.page.click("#refresh")
+        for state, words in (("accepted", "Removing…"), ("dispatched", "Waiting for the feeder…")):
+            self.states["cmd-1"] = (state, None)
+            self.shows("#schedule-result", words)
+            self.page.wait_for_timeout(1700)
+            with self.subTest(state=state):
+                self.assertEqual(self.page.locator(".pk-meal-row").count(), rows)
+                self.assertEqual(self.page.locator(".pk-meal-row").first.text_content(), first)
+        self.states["cmd-1"] = ("observed", None)
+        self.shows("#schedule-result", "Removed")
+        self.page.wait_for_function(f"document.querySelectorAll('.pk-meal-row').length === {rows - 1}")
+
+    def test_a_removal_that_isnt_seen_leaves_the_meal_where_the_feeder_has_it(self):
+        """Negative control for the above: refused, the feeder still has it, so the row stays."""
+        self.prime()
+        self.answer()
+        self.rewrite(self.ready())
+        self.open(shell=True, tab="schedule")
+        for number in range(1, 8):
+            self.page.select_option("#schedule-day", str(number))
+            if self.page.locator(".pk-meal-row").count():
+                break
+        rows = self.page.locator(".pk-meal-row").count()
+        self.page.locator(".pk-meal-row").first.get_by_role("button", name="Remove").click()
+        self.states["cmd-1"] = ("refused", "offline")
+        self.shows("#schedule-result", "Not sent")
+        self.page.wait_for_timeout(800)
+        self.assertEqual(self.page.locator(".pk-meal-row").count(), rows)
 
     def test_guests_never_read_admin_steps_or_the_word_connector(self):
         self.admin = False

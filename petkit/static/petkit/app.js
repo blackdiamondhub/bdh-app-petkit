@@ -55,7 +55,18 @@
   // A result shows under the control that sent it, on that tab: feeding on Today, schedule
   // changes and pauses at the top of the Schedule list.
   const SLOTS = { today: "result", schedule: "schedule-result" };
-  const ICONS = { good: "fa-circle-check", warn: "fa-triangle-exclamation", bad: "fa-circle-xmark" };
+  const ICONS = { good: "fa-circle-check", warn: "fa-triangle-exclamation", bad: "fa-circle-xmark",
+    neutral: "fa-circle-info" };
+  // The hub's not-confirmed lines per command (views.UNCONFIRMED), for when the page words a
+  // result itself: the sheet timed out, or the page stopped asking before a final answer.
+  const UNCONFIRMED = JSON.parse(document.getElementById("pk-unconfirmed").textContent);
+  const notConfirmed = (kind, ctx = {}) => ({ tone: "warn", words: "Not confirmed",
+    detail: (UNCONFIRMED[kind] || UNCONFIRMED[""]).replace("{day}", ctx.day || "That day") });
+  // How many times a command's status is asked for before the page stops and says Not confirmed.
+  const POLL_TRIES = 120;
+  // The reason a result line already gives, per slot (offline, busy, too_soon, limit): the amber
+  // line above the button doesn't say it again while that result shows.
+  const shownCause = {};
   // An amber or red result stays until the next action or this long.
   const CLEAR_AFTER = 10000;
   const clearTimers = {};
@@ -128,8 +139,8 @@
     at = Math.max(at, local);
     return at ? Math.max(0, Math.ceil(at - now())) : 0;
   }
-  // Why the feed button can't feed right now: null when it can, else {line}, the amber line above
-  // the button ("" when the reason shows elsewhere, e.g. the notice at the top, or needs no words).
+  // Why the feed button can't feed right now: null when it can, else {line, cause}, the amber line
+  // above the button ("" when the reason shows elsewhere, e.g. the notice at the top, or needs no words).
   // The button itself never says why: it keeps "Feed N portions", dimmed.
   function blocked() {
     if (!latest || latest.error) return { line: "" };
@@ -141,13 +152,13 @@
     }
     if (noSheet || !hasSheet()) return { line: "Open PetKit from the home screen to feed." };
     if (asking) return { line: "" };
-    if (offline(device)) return { line: "The feeder is offline." };
+    if (offline(device)) return { line: "The feeder is offline.", cause: "offline" };
     const left = waitFor(device);
-    if (left > COUNTDOWN) return { line: `Feeding limit reached. Try again at ${atText(left)}.` };
-    if (left > 0) return { line: `Next feed in ${clock(left)}.` };
+    if (left > COUNTDOWN) return { line: `Feeding limit reached. Try again at ${atText(left)}.`, cause: "limit" };
+    if (left > 0) return { line: `Next feed in ${clock(left)}.`, cause: "too_soon" };
     if (latest.stale) return { line: "" };
     if (!device.supported) return { line: "This feeder can't be fed from here." };
-    if (device.feeding === true) return { line: "The feeder is feeding now." };
+    if (device.feeding === true) return { line: "The feeder is feeding now.", cause: "busy" };
     if (!device.can_feed) return { line: "The feeder isn't ready to feed." };
     return null;
   }
@@ -166,7 +177,8 @@
     });
     $("portion-cups").textContent = device && device.feed.portion_cups ? `1 portion = ${device.feed.portion_cups}` : "";
     const why = busy ? null : blocked();
-    const line = why ? why.line : "";
+    // Said once: not on this line while the result under the button gives the same reason.
+    const line = why && !(why.cause && why.cause === shownCause.today) ? why.line : "";
     $("feed-why-text").textContent = line;
     $("feed-why").hidden = !line;
     go.querySelector(".pk-go-label").textContent = `Feed ${portionsText(chosen)}`;
@@ -200,6 +212,7 @@
     const box = $(SLOTS[slot]);
     clearTimeout(clearTimers[slot]);
     clear(box);
+    shownCause[slot] = (text && text.cause) || null;
     if (!text) { box.hidden = true; delete box.dataset.tone; return; }
     box.dataset.tone = text.tone;
     if (text.tone === "pending") box.appendChild(node("span", "", "pk-spinner"));
@@ -212,7 +225,7 @@
     if (text.detail) box.appendChild(node("span", ` ${text.detail}`, "pk-detail"));
     box.hidden = false;
     if (text.tone === "warn" || text.tone === "bad") {
-      clearTimers[slot] = setTimeout(() => showResult(slot, null), CLEAR_AFTER);
+      clearTimers[slot] = setTimeout(() => { showResult(slot, null); renderFeed(); }, CLEAR_AFTER);
     }
   }
   function showAll(text) { Object.keys(SLOTS).forEach((slot) => showResult(slot, text)); }
@@ -227,15 +240,17 @@
   // Follow one command until the hub says it's final; "Fed" only when the feeder's own
   // record shows it (the connector reports it against this command).
   async function follow(entry) {
-    for (let tries = 0; tries < 120 && !entry.final; tries += 1) {
+    for (let tries = 0; tries < POLL_TRIES && !entry.final; tries += 1) {
       try {
         const res = await request(statusUrl(entry));
         const was = JSON.stringify(entry.text);
-        entry.text = res.text;
+        const text = { ...res.text, cause: causeOf(entry, res) };
+        if (res.final && text.cause && entry.kind === "feed") await withTime(entry, text);
+        entry.text = text;
         entry.final = res.final;
         entry.at = res.at || entry.at;
         if (res.state === "refused" && res.reason === "offline") offlineAt[entry.key] = (latest && latest.updated_at) || 0;
-        if (latestIn(entry.slot) === entry && (entry.final || JSON.stringify(res.text) !== was)) showResult(entry.slot, res.text);
+        if (latestIn(entry.slot) === entry && (entry.final || JSON.stringify(text) !== was)) showResult(entry.slot, text);
         if (entry.final) rerender();
         else renderRequests();
       } catch (error) {
@@ -243,24 +258,48 @@
       }
       if (!entry.final) await new Promise((resolve) => { setTimeout(resolve, tries < 10 ? 1500 : 5000); });
     }
+    if (!entry.final) {
+      // The page stopped asking without a final answer: say so, give the controls back, and send
+      // nothing again (the hub may still carry it out).
+      entry.final = true;
+      entry.text = notConfirmed(entry.kind, entry.ctx);
+      if (latestIn(entry.slot) === entry) showResult(entry.slot, entry.text);
+      rerender();
+    }
     refresh();
   }
+  // Which blocked reason a refusal gives (so the amber line doesn't repeat it).
+  function causeOf(entry, res) {
+    if (res.state !== "refused") return null;
+    if (res.reason === "offline" || res.reason === "busy") return res.reason;
+    if (entry.kind !== "feed") return null;
+    return { rate_limited: "too_soon", cap_reached: "limit" }[res.reason] || null;
+  }
+  // A feed turned away as too soon or over the limit: once the page knows when it can feed
+  // again, the result says it ("Try again in 1:01." / "Try again at 3:36 AM.").
+  async function withTime(entry, text) {
+    await refresh();
+    const device = latest && latest.feeders.find((item) => item.key === entry.key);
+    const left = device ? waitFor(device) : 0;
+    if (left > 0) Object.assign(text, retryText("feed", left));
+  }
+  function retryText(kind, left) {
+    const limit = left > COUNTDOWN;
+    if (kind !== "feed") return { detail: limit ? `Try again at ${atText(left)}.` : `Try again in ${clock(left)}.` };
+    return limit ? { detail: `Feeding limit reached. Try again at ${atText(left)}.`, cause: "limit" } :
+      { detail: `Too soon after the last feed. Try again in ${clock(left)}.`, cause: "too_soon" };
+  }
   // Sheet errors the page explains; "cancelled" (the person let go) says nothing.
-  function sheetError(error, kind, slot) {
+  function sheetError(error, kind, slot, ctx) {
     const code = error && error.code;
     if (code === "cancelled") return;
     if (code === "no_shell") { noSheet = true; return; }
     if (code === "timeout") {
-      showResult(slot, { tone: "warn", words: "Not confirmed", detail: "Check History before trying again." });
+      showResult(slot, notConfirmed(kind, ctx));
       return;
     }
     if (code === "rate_limited" && typeof error.retry_after === "number") {
-      const left = Math.ceil(error.retry_after);
-      const detail = kind !== "feed" ?
-        (left > COUNTDOWN ? `Try again at ${atText(left)}.` : `Try again in ${clock(left)}.`) :
-        left > COUNTDOWN ? `Feeding limit reached. Try again at ${atText(left)}.` :
-          `Too soon after the last feed. Try again in ${clock(left)}.`;
-      showResult(slot, { tone: "bad", words: "Not sent", detail });
+      showResult(slot, { tone: "bad", words: "Not sent", ...retryText(kind, Math.ceil(error.retry_after)) });
       return;
     }
     // Never the hub's own message: it can name reasons a guest shouldn't see.
@@ -284,7 +323,7 @@
       showResult(slot, entry.text);
       follow(entry);
     } catch (error) {
-      sheetError(error, kind, slot);
+      sheetError(error, kind, slot, extra.ctx);
     } finally {
       asking = false;
       rerender();
