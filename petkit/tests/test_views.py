@@ -1,6 +1,7 @@
 """PetKit's pages, tile, voice tools and settings: readings only, and nothing private leaves the app."""
 
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from unittest import mock
 
@@ -95,12 +96,43 @@ class StateTests(PageCase):
         self.assertFalse(body["is_admin"])
         self.assertEqual(len(body["feeders"]), 1)
 
-    def test_no_account_says_how_to_connect_it(self):
+    def test_no_account_tells_an_admin_where_to_sign_in_and_a_guest_only_that_it_isnt_available(self):
         with mock.patch.object(cloud, "credentials", lambda: ("", "", "US")):
             body = self.state()
-        self.assertEqual(body["account"], "not_configured")
-        self.assertEqual(body["feeders"], [])
-        self.assertIn("Connect your PetKit account", body["error"])
+            self.assertEqual(body["account"], "not_configured")
+            self.assertEqual(body["feeders"], [])
+            self.assertEqual(body["error"], "Sign in to PetKit in Settings → Apps → PetKit.")
+            self.admin = False
+            self.assertEqual(self.state()["error"], views.GUEST_ERROR)
+
+    def test_a_failed_sign_in_names_the_settings_page_for_admins_only(self):
+        self.prime()
+        snapshot.failure(self.account, cloud.SIGN_IN_FAILED, False)
+        body = self.state()
+        self.assertEqual(body["account"], "signed_out")
+        self.assertEqual(body["error"], "PetKit sign-in failed. Check the account and region in Settings → Apps → PetKit.")
+        self.admin = False
+        self.assertEqual(self.state()["error"], views.GUEST_ERROR)
+
+    def test_a_guest_never_reads_an_admin_step_in_any_account_notice(self):
+        """Every notice the connector can raise, as a guest: the guest line or words with no admin step."""
+        messages = [cloud.SIGNED_OUT, cloud.SIGN_IN_FAILED,
+                    f"Use a two-letter PetKit account country code in {cloud.SETTINGS}.",
+                    "PetKit is not answering.", "Ask the connector admin."]
+        for message in messages:
+            for signed_in in (True, False):
+                with self.subTest(message=message, signed_in=signed_in):
+                    self.admin = True
+                    self.prime()
+                    snapshot.failure(self.account, message, signed_in)
+                    self.admin = False
+                    error = self.state()["error"]
+                    for word in ("settings", "admin", "connector", "sign in", "account"):
+                        self.assertNotIn(word, error.lower())
+                    self.assertTrue(error)
+        # A plain outage reads the same for everyone.
+        snapshot.failure(self.account, "PetKit is not answering.", True)
+        self.assertEqual(self.state()["error"], "PetKit is not answering.")
 
 
 class CommandStatusTests(PageCase):
@@ -115,10 +147,26 @@ class CommandStatusTests(PageCase):
         self.assertTrue(body["text"]["words"])
 
     def test_fed_names_the_amount_only_once_observed(self):
-        self.assertEqual(views.result(_res("observed"), 2)["text"]["words"], "Fed")
-        self.assertIn("2 portions", json.dumps(views.result(_res("observed"), 2)["text"]))
-        self.assertNotEqual(views.result(_res("timed_out"), 2)["text"]["words"], "Fed")
-        self.assertNotEqual(views.result(_res("dispatched"), 2)["text"]["words"], "Fed")
+        self.assertEqual(views.result(_res("observed"), "feed", 2)["text"]["words"], "Fed")
+        self.assertIn("2 portions", json.dumps(views.result(_res("observed"), "feed", 2)["text"]))
+        self.assertNotEqual(views.result(_res("timed_out"), "feed", 2)["text"]["words"], "Fed")
+        self.assertNotEqual(views.result(_res("dispatched"), "feed", 2)["text"]["words"], "Fed")
+
+    def test_the_page_names_the_command_and_the_view_checks_what_it_says(self):
+        self.prime()
+        res = self.hub.confirm(KEY, "feed", 1)
+        url = reverse("petkit_command_status", args=[res["command_id"]])
+
+        def words(**query):
+            return Client().get(url, query).json()["text"]["words"]
+        self.assertEqual(words(kind="pause", day="Sunday"), "Pausing Sunday…")
+        self.assertEqual(words(kind="resume", day="Sunday"), "Resuming Sunday…")
+        # A day that isn't one is dropped, not echoed; an unknown kind gets the plain words.
+        self.assertEqual(words(kind="pause", day="Funday"), "Pausing…")
+        self.assertEqual(words(kind="bogus"), "Sending…")
+        self.assertEqual(words(), "Sending…")
+        self.assertEqual(views.context({"name": "x" * 99, "when": "a\nb", "amount": "\x00"}),
+                         {"name": "x" * 32, "when": "a b"})
 
     def test_unknown_and_unavailable(self):
         self.prime()
@@ -127,11 +175,94 @@ class CommandStatusTests(PageCase):
         self.assertEqual(Client().get(reverse("petkit_command_status", args=["nope"])).status_code, 503)
 
 
-def _res(state):
+def _res(state, reason=None):
     from bdh_sdk import appliances as ap
 
-    return ap.CommandResult.from_dict({"command_id": "c1", "state": state, "reason": None, "at": 0,
+    return ap.CommandResult.from_dict({"command_id": "c1", "state": state, "reason": reason, "at": 0,
                                        "value_observed": None})
+
+
+FEEDING = re.compile(r"\b(fed|bowl|portions?|feeding|feed)\b", re.IGNORECASE)
+CTX = {"name": "Breakfast", "when": "Sun 8:00 AM", "amount": "0.1 cup", "day": "Sunday"}
+
+
+class ResultWordsTests(SimpleTestCase):
+    """Every command the page sends, in every state and for every reason, says its own thing (UX copy)."""
+
+    def combos(self):
+        from bdh_sdk import appliances as ap
+
+        reasons = (None, *ap.POLICY_REASONS, *ap.LINK_REASONS, *ap.FAILED_REASONS)
+        for kind in (*views.KINDS, None, "bogus"):
+            for state in ap.STATES:
+                for reason in reasons:
+                    try:
+                        res = _res(state, reason)
+                    except ValueError:
+                        continue
+                    yield kind, state, reason, res
+
+    def test_every_command_state_and_reason(self):
+        tones = {"accepted": {"pending"}, "dispatched": {"pending"}, "observed": {"good"}, "timed_out": {"warn"},
+                 "refused": {"bad"}, "failed": {"bad", "neutral"}}
+        count = 0
+        for kind, state, reason, res in self.combos():
+            for portions, ctx in ((None, {}), (2, CTX)):
+                with self.subTest(kind=kind, state=state, reason=reason, ctx=bool(ctx)):
+                    text = views.result(res, kind, portions, ctx)["text"]
+                    full = f'{text["words"]} {text["detail"]}'
+                    count += 1
+                    self.assertTrue(text["words"])
+                    self.assertIn(text["tone"], tones[state])
+                    # No reason codes, nothing about the hub's parts or an admin's settings: guests read these.
+                    self.assertNotIn("_", full)
+                    for word in ("connector", "hub", "settings", "admin", "None", "{"):
+                        self.assertNotIn(word, full.lower() if word.islower() else full)
+                    # "…" only on a word that's still pending.
+                    self.assertEqual("…" in text["words"], state == "accepted")
+                    self.assertEqual("…" in text["detail"], state == "dispatched")
+                    if state == "refused":
+                        self.assertEqual(text["words"], "Not sent")
+                    if kind != "feed":
+                        self.assertIsNone(FEEDING.search(full), full)
+        self.assertGreater(count, 400)
+
+    def test_the_ux_copy(self):
+        def say(kind, state, reason=None, portions=None, ctx=CTX):
+            text = views.result(_res(state, reason), kind, portions, ctx)["text"]
+            return text["words"], text["detail"]
+        self.assertEqual(say("feed", "accepted"), ("Sending…", ""))
+        self.assertEqual(say("feed", "dispatched"), ("Sent", "Waiting for the feeder…"))
+        self.assertEqual(say("feed", "observed", portions=1), ("Fed", "1 portion · 0.1 cup"))
+        self.assertEqual(say("feed", "timed_out"),
+                         ("Not confirmed", "The feeder didn't report back. Check the bowl before feeding again."))
+        self.assertEqual(say("feed", "refused", "offline"), ("Not sent", "The feeder is offline."))
+        self.assertEqual(say("feed", "refused", "busy"), ("Not sent", "The feeder is busy. Try again in a moment."))
+        self.assertEqual(say("feed", "refused", "connector_changed"), ("Not sent", "Try again."))
+        self.assertEqual(say("meal_save", "accepted"), ("Saving…", ""))
+        self.assertEqual(say("meal_save", "observed"), ("Saved", "Breakfast · Sun 8:00 AM"))
+        self.assertEqual(say("meal_save", "timed_out"),
+                         ("Not confirmed", "The schedule may not have changed. Refresh to check."))
+        self.assertEqual(say("meal_remove", "accepted"), ("Removing…", ""))
+        self.assertEqual(say("meal_remove", "observed"), ("Removed", "Breakfast"))
+        self.assertEqual(say("meal_remove", "dispatched"), ("Sent", "Waiting for the feeder…"))
+        self.assertEqual(say("meal_save", "refused", "offline"), ("Not sent", "The feeder is offline."))
+        self.assertEqual(say("pause", "accepted"), ("Pausing Sunday…", ""))
+        self.assertEqual(say("pause", "observed"), ("Paused", "No meals on Sunday."))
+        self.assertEqual(say("pause", "timed_out"), ("Not confirmed", "Sunday may not be paused. Refresh to check."))
+        self.assertEqual(say("resume", "accepted"), ("Resuming Sunday…", ""))
+        self.assertEqual(say("resume", "observed"), ("Resumed", "Sunday's meals are back on."))
+        self.assertEqual(say("resume", "timed_out"),
+                         ("Not confirmed", "Sunday may still be paused. Refresh to check."))
+
+    def test_each_command_reads_differently_from_feeding(self):
+        """The class of bug: a schedule change worded as a feed ("Fed", "Check the bowl")."""
+        for state in ("accepted", "observed", "timed_out"):
+            feed = views.result(_res(state), "feed", 1, CTX)["text"]
+            for kind in ("meal_save", "meal_remove", "pause", "resume"):
+                with self.subTest(state=state, kind=kind):
+                    other = views.result(_res(state), kind, 1, CTX)["text"]
+                    self.assertNotEqual((other["words"], other["detail"]), (feed["words"], feed["detail"]))
 
 
 class TileVoiceSettingsTests(PageCase):

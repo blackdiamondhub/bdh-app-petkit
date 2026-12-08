@@ -11,10 +11,11 @@ from . import cloud, config, domain, gate, snapshot
 from .errors import AppError
 
 # The pages format with ``domain``, read settings through ``config`` and catch ``AppError``.
-__all__ = ["MAX_AGE", "AppError", "account_state", "config", "domain", "feed_defaults", "local_id",
+__all__ = ["MAX_AGE", "SIGNED_OUT", "AppError", "account_state", "config", "domain", "feed_defaults", "local_id",
            "parse_local_id", "refresh", "status", "values"]
 
 MAX_AGE = 300
+SIGNED_OUT = cloud.SIGNED_OUT
 
 
 def values(device):
@@ -77,7 +78,7 @@ def status(now=None):
     error = saved.get("error") or ""
     state = account_state(saved)
     if state == "not_configured":
-        error = "Connect your PetKit account in hub admin settings."
+        error = SIGNED_OUT
     elif state == "checking" and not error:
         error = "Signing in to PetKit."
     return {"account": state, "feeders": feeders, "updated_at": updated, "stale": stale, "error": error}

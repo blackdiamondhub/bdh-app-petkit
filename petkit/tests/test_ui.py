@@ -10,6 +10,7 @@ import json
 import os
 import time
 from unittest import mock, skipUnless
+from urllib.parse import parse_qs, urlsplit
 
 from bdh_sdk.testing import FakeAppliances, VendorDouble, install_fake_appliances
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
@@ -23,12 +24,22 @@ from petkit.ui import views
 KEY = "kitchen_feeder"
 WIDTHS = (390, 601, 768, 1024, 1280, 1440, 1680, 1920)
 SHOTS = os.environ.get("PETKIT_SHOTS")
-# Stand in for the hub shell: embedded, with a confirm sheet that records each request.
+# Stand in for the hub shell: embedded, with a confirm sheet that records each request and
+# answers cmd-1, cmd-2... (or turns it away with window.__reject, as the hub's sheet does).
 SHELL = """() => {
   window.__asked = [];
   Object.defineProperty(window.bdh, "embedded", { value: true, configurable: true });
-  window.bdh.confirm = async (request) => { window.__asked.push(request); return { command_id: "cmd-1" }; };
+  window.bdh.confirm = async (request) => {
+    window.__asked.push(request);
+    if (window.__reject) throw window.__reject;
+    return { command_id: `cmd-${window.__asked.length}` };
+  };
   document.getElementById("refresh").click();
+}"""
+# A result line that's showing and says ``text``.
+SHOWS = """([selector, text]) => {
+  const box = document.querySelector(selector);
+  return Boolean(box && !box.hidden && box.textContent.includes(text));
 }"""
 # Anything inside the app that sticks out of the viewport or its card.
 OVERFLOW = """() => {
@@ -99,6 +110,7 @@ class BrowserTests(StaticLiveServerTestCase):
             change(body)
             route.fulfill(response=response, body=json.dumps(body))
         self.page.route(lambda url: state in url, handle)
+        self.addCleanup(self.page.unroute_all, behavior="ignoreErrors")
 
     def ready(self):
         """A feeder whose own cooldown has passed (a new store starts with one), so only the hub limits it."""
@@ -119,6 +131,31 @@ class BrowserTests(StaticLiveServerTestCase):
     def label(self):
         return self.page.locator("#feed-go .pk-go-label").inner_text()
 
+    def why(self):
+        """The amber line above the feed button, or None when it isn't showing."""
+        line = self.page.locator("#feed-why")
+        return line.inner_text().strip() if line.is_visible() else None
+
+    def answer(self):
+        """The hub's answer for each command: ``self.states[command_id] = (state, reason)``; accepted until set."""
+        from bdh_sdk import appliances as ap
+
+        self.states = {}
+
+        def status(command_id):
+            state, reason = self.states.get(command_id, ("accepted", None))
+            return ap.CommandResult.from_dict({"command_id": command_id, "state": state, "reason": reason,
+                                               "at": time.time(), "value_observed": None})
+        patcher = mock.patch.object(views.ap.client, "status", status)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def shows(self, selector, text):
+        self.page.wait_for_function(SHOWS, arg=[selector, text])
+
+    def line(self, selector):
+        return " ".join(self.page.locator(selector).text_content().split())
+
     def shot(self, name):
         if SHOTS:
             os.makedirs(SHOTS, exist_ok=True)
@@ -129,10 +166,10 @@ class BrowserTests(StaticLiveServerTestCase):
     def test_a_feeder_the_hub_hasnt_connected_waits_and_says_where_to_connect_it(self):
         self.prime("proposed")
         self.open(shell=True)
-        self.assertEqual(self.label(), "Waiting to connect")
+        # The button keeps its words, dimmed; why goes on the line above it.
+        self.assertRegex(self.label(), r"^Feed \d portions?$")
         self.assertTrue(self.page.locator("#feed-go").is_disabled())
-        self.assertTrue(self.page.locator("#connect-note").is_visible())
-        self.assertIn("Settings → Connectors", self.page.locator("#connect-text").inner_text())
+        self.assertEqual(self.why(), "Connect this feeder in Settings → Connectors to feed from here.")
         # The readings still show.
         self.assertEqual(self.page.locator("#online-text").inner_text(), "Online")
         self.shot("admin-proposed-1920")
@@ -140,9 +177,9 @@ class BrowserTests(StaticLiveServerTestCase):
     def test_outside_the_hub_shell_the_button_sends_people_to_the_hub(self):
         self.prime()
         self.open()
-        self.assertEqual(self.label(), "Open on the hub to feed")
+        self.assertRegex(self.label(), r"^Feed \d portions?$")
         self.assertTrue(self.page.locator("#feed-go").is_disabled())
-        self.assertFalse(self.page.locator("#connect-note").is_visible())
+        self.assertEqual(self.why(), "Open PetKit from the home screen to feed.")
 
     def test_in_the_shell_a_feed_goes_to_the_hubs_confirm_sheet_once(self):
         self.prime()
@@ -167,12 +204,20 @@ class BrowserTests(StaticLiveServerTestCase):
             body["feeders"][0]["next_feed_at"] = soon["at"]
         self.rewrite(change)
         self.open(shell=True)
-        self.assertRegex(self.label(), r"^Next feed \d+:\d\d$")
+        self.assertRegex(self.why(), r"^Next feed in 1:[0-3]\d\.$")
+        self.assertRegex(self.label(), r"^Feed \d portions?$")
         soon["at"] = time.time() + 3000
         self.page.click("#refresh")
-        self.page.wait_for_function("document.querySelector('#feed-go .pk-go-label').textContent.startsWith('Limit')")
-        self.assertRegex(self.label(), r"^Limit reached · try at \d")
+        self.page.wait_for_function("document.getElementById('feed-why-text').textContent.startsWith('Feeding limit')")
+        self.assertRegex(self.why(), r"^Feeding limit reached\. Try again at \d{1,2}:\d\d [AP]M\.$")
+        self.assertRegex(self.label(), r"^Feed \d portions?$")
         self.assertTrue(self.page.locator("#feed-go").is_disabled())
+        # It counts down live and the button comes back by itself, with no refresh.
+        soon["at"] = time.time() + 3
+        self.page.click("#refresh")
+        self.page.wait_for_function("document.getElementById('feed-why-text').textContent.startsWith('Next feed in 0:0')")
+        self.page.wait_for_function("!document.getElementById('feed-go').disabled", timeout=8000)
+        self.assertIsNone(self.why())
 
     def test_two_feeders_get_a_switch_and_one_feeder_doesnt(self):
         self.prime()
@@ -212,7 +257,7 @@ class BrowserTests(StaticLiveServerTestCase):
             # "Updated 9:41 PM" is the sync time; "Update" as an instruction never shows.
             self.assertNotRegex(self.page.locator("#petkit-app").inner_text(), r"\bUpdate\b")
         self.open(shell=True)
-        note = self.page.locator("#connect-text").inner_text()
+        note = self.page.locator("#feed-why-text").inner_text()
         self.assertEqual(note, "Feeding isn't available here right now.")
         self.assertNotIn("hub", note.lower())
         self.assertNotIn("Settings", note)
@@ -224,6 +269,170 @@ class BrowserTests(StaticLiveServerTestCase):
             self.admin = admin
             self.open(shell=True, tab="history")
             self.assertEqual(self.page.locator(".pk-requests h3").inner_text(), "Requested here")
+
+    # -- results --------------------------------------------------------------------------------------
+
+    def test_each_result_shows_under_the_control_that_sent_it_in_its_own_words(self):
+        self.prime()
+        self.answer()
+        self.rewrite(self.ready())
+        urls = []
+        self.page.on("request", lambda req: urls.append(req.url) if "/cmd-" in req.url else None)
+        self.open(shell=True)
+        self.page.click("#feed-go")
+        self.shows("#result", "Sending…")
+        self.assertFalse(self.page.locator("#schedule-result").is_visible())
+        self.states["cmd-1"] = ("observed", None)
+        self.shows("#result", "Fed")
+        self.page.click("#tab-schedule")
+        self.assertFalse(self.page.locator("#schedule-result").is_visible())
+        self.page.click("#pause-day")
+        self.shows("#schedule-result", "Pausing Sunday…")
+        self.states["cmd-2"] = ("observed", None)
+        self.shows("#schedule-result", "Paused")
+        self.assertEqual(self.line("#schedule-result"), "Paused No meals on Sunday.")
+        # The feed's own line stays on Today, in feeding words; the pause's never are.
+        self.assertIn("Fed", self.page.locator("#result").text_content())
+        kinds = {cid: {parse_qs(urlsplit(url).query).get("kind", [""])[0] for url in urls if f"/{cid}/" in url}
+                 for cid in ("cmd-1", "cmd-2")}
+        self.assertEqual(kinds, {"cmd-1": {"feed"}, "cmd-2": {"pause"}})
+
+    def test_the_control_that_sent_a_request_is_held_until_its_answer(self):
+        self.prime()
+        self.answer()
+        self.rewrite(self.ready())
+        self.open(shell=True)
+        label = self.label()
+        self.page.click("#feed-go")
+        self.shows("#result", "Sending…")
+        go = self.page.locator("#feed-go")
+        for state, words in ((None, "Sending…"), ("dispatched", "Waiting for the feeder…")):
+            if state:
+                self.states["cmd-1"] = (state, None)
+                self.shows("#result", words)
+            with self.subTest(state=state):
+                self.assertTrue(go.is_disabled())
+                self.assertEqual(go.get_attribute("aria-busy"), "true")
+                self.assertEqual(self.label(), label)
+                self.assertTrue(all(chip.is_disabled() for chip in self.page.locator(".pk-chip").all()))
+                self.assertIsNone(self.why())
+                self.assertEqual(self.page.locator("#result .pk-spinner").count(), 1)
+        self.states["cmd-1"] = ("observed", None)
+        self.page.wait_for_function("!document.getElementById('feed-go').disabled")
+        self.assertEqual(go.get_attribute("aria-busy"), "false")
+        # The schedule: every action is held while a change is open, and the row being changed spins.
+        self.page.click("#tab-schedule")
+        for number in range(1, 8):
+            self.page.select_option("#schedule-day", str(number))
+            if self.page.locator(".pk-meal-row").count():
+                break
+        rows = self.page.locator(".pk-meal-row").count()
+        self.assertGreater(rows, 0)
+        before = self.page.locator(".pk-meal-row").first.text_content()
+        self.page.locator(".pk-meal-row").first.get_by_role("button", name="Remove").click()
+        self.shows("#schedule-result", "Removing…")
+        self.assertTrue(self.page.locator("#pause-day").is_disabled())
+        self.assertTrue(self.page.locator("#add-meal").is_disabled())
+        self.assertEqual(self.page.locator("#schedule-actions").get_attribute("aria-busy"), "true")
+        self.assertTrue(all(b.is_disabled() for b in self.page.locator(".pk-meal-row button").all()))
+        self.assertEqual(self.page.locator(".pk-meal-row").count(), rows)
+        self.assertEqual(self.page.locator(".pk-meal-row").first.locator(".pk-spinner").count(), 1)
+        self.assertEqual(self.page.locator(".pk-meal-row").first.text_content(), before)
+        # Negative control: once it's answered, nothing is held.
+        self.states["cmd-2"] = ("refused", "busy")
+        self.shows("#schedule-result", "Not sent")
+        self.page.wait_for_function("!document.getElementById('pause-day').disabled")
+        self.assertEqual(self.page.locator(".pk-meal-row .pk-spinner").count(), 0)
+
+    def test_amber_and_red_results_clear_after_ten_seconds_and_green_stays(self):
+        self.prime()
+        self.answer()
+        self.rewrite(self.ready())
+        self.page.clock.install()
+        self.open(shell=True)
+        for number, (state, reason, tone) in enumerate(
+                (("timed_out", None, "warn"), ("refused", "busy", "bad"), ("observed", None, "good")), start=1):
+            with self.subTest(tone=tone):
+                self.page.wait_for_function("!document.getElementById('feed-go').disabled")
+                self.states[f"cmd-{number}"] = (state, reason)
+                self.page.click("#feed-go")
+                self.page.wait_for_function(f"document.getElementById('result').dataset.tone === '{tone}'")
+                self.page.clock.fast_forward(5000)
+                self.assertTrue(self.page.locator("#result").is_visible())
+                self.page.clock.fast_forward(6000)
+                if tone == "good":
+                    self.page.wait_for_timeout(300)
+                    self.assertTrue(self.page.locator("#result").is_visible())
+                else:
+                    self.page.wait_for_function("document.getElementById('result').hidden")
+
+    def test_a_feed_turned_away_offline_says_so_in_red_and_the_badge_agrees(self):
+        self.prime()
+        self.answer()
+        self.rewrite(self.ready())
+        self.open(shell=True)
+        self.assertEqual(self.page.locator("#online-text").inner_text(), "Online")
+        # Negative control: busy is red too, but says nothing about the feeder being offline.
+        self.states["cmd-1"] = ("refused", "busy")
+        self.page.click("#feed-go")
+        self.shows("#result", "Not sent")
+        self.assertEqual(self.line("#result"), "Not sent The feeder is busy. Try again in a moment.")
+        self.assertEqual(self.page.locator("#online-text").inner_text(), "Online")
+        self.page.wait_for_function("!document.getElementById('feed-go').disabled")
+        self.states["cmd-2"] = ("refused", "offline")
+        self.page.click("#feed-go")
+        self.page.wait_for_function(SHOWS, arg=["#result", "offline"])
+        self.assertEqual(self.line("#result"), "Not sent The feeder is offline.")
+        self.assertEqual(self.page.locator("#result").get_attribute("data-tone"), "bad")
+        self.assertEqual(self.page.locator("#result .fa-circle-xmark").count(), 1)
+        self.page.wait_for_function("document.getElementById('online-text').textContent === 'Offline'")
+        self.page.wait_for_timeout(2000)  # the refresh after the answer keeps it
+        self.assertEqual(self.page.locator("#online-text").inner_text(), "Offline")
+        self.assertEqual(self.why(), "The feeder is offline.")
+        self.assertTrue(self.page.locator("#feed-go").is_disabled())
+
+    def test_the_hubs_too_soon_and_limit_answers_read_as_not_sent(self):
+        self.prime()
+        self.rewrite(self.ready())
+        self.open(shell=True)
+        self.page.evaluate("() => { window.__reject = { code: 'rate_limited', retry_after: 61 }; }")
+        self.page.click("#feed-go")
+        self.page.wait_for_function("document.getElementById('result').dataset.tone === 'bad'")
+        self.assertEqual(self.line("#result"), "Not sent Too soon after the last feed. Try again in 1:01.")
+        self.page.evaluate("() => { window.__reject = { code: 'rate_limited', retry_after: 3000 }; }")
+        self.page.click("#feed-go")
+        self.page.wait_for_function(SHOWS, arg=["#result", "limit"])
+        self.assertRegex(self.line("#result"),
+                         r"^Not sent Feeding limit reached\. Try again at \d{1,2}:\d\d [AP]M\.$")
+        # Anything else the sheet says is never shown as is: it can carry reasons meant for an admin.
+        self.page.evaluate("() => { window.__reject = { code: 'not_admitted', message: 'connector not admitted' }; }")
+        self.page.click("#feed-go")
+        self.page.wait_for_function(SHOWS, arg=["#result", "Try again."])
+        self.assertEqual(self.line("#result"), "Not sent Try again.")
+
+    def test_guests_never_read_admin_steps_or_the_word_connector(self):
+        self.admin = False
+        self.prime()
+        self.answer()
+        self.rewrite(self.ready())
+        self.open(shell=True)
+        self.states["cmd-1"] = ("refused", "connector_changed")
+        self.page.click("#feed-go")
+        self.shows("#result", "Not sent")
+        self.assertEqual(self.line("#result"), "Not sent Try again.")
+        snapshot.failure(self.account, cloud.SIGN_IN_FAILED, False)
+        cases = {"account-error": lambda: mock.patch.object(cloud, "credentials", lambda: CREDENTIALS),
+                 "signed-out": lambda: mock.patch.object(cloud, "credentials", lambda: ("",) * len(CREDENTIALS))}
+        for name, patch in cases.items():
+            with self.subTest(name), patch():
+                self.open(shell=True)
+                self.page.wait_for_function("document.getElementById('notice').textContent.trim() !== ''")
+                self.assertEqual(self.page.locator("#notice").inner_text().strip(), views.GUEST_ERROR)
+                self.assertIsNone(self.why())
+                text = self.page.locator("#petkit-app").inner_text()
+                for word in ("connector", "Settings", "admin", "Sign in"):
+                    self.assertNotIn(word, text)
+                self.shot(f"guest-{name}-1920")
 
     # -- layout ---------------------------------------------------------------------------------------
 

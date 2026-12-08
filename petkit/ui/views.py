@@ -60,12 +60,112 @@ def dated(device, twelve, now=None):
         for row in device.get("history") or []]}
 
 
-def result(res, portions=None):
-    """A :class:`~bdh_sdk.appliances.CommandResult` and the words the page shows for it (UX rule 43)."""
-    amount = f"{portions} portion{'s' if portions != 1 else ''}" if type(portions) is int else ""
-    text = ap.result_text(res.state, res.reason, done="Fed", waiting="Waiting for the feeder",
-                          observed=amount, unconfirmed="Check the bowl")
-    return {**res.to_dict(), "final": res.final, "text": text.to_dict()}
+# -- what a command's result says -----------------------------------------------------------------
+#
+# Each command the page sends has its own words (UX copy, 0.3.0). The page names the command's kind
+# and what to call it (``context``); a kind it doesn't name gets GENERIC words. Only "feed" ever says
+# "Fed", names portions or points at the bowl. No reason codes, and never "connector": guests read these.
+# "…" only on a word that's still pending.
+
+KINDS = ("feed", "meal_save", "meal_remove", "pause", "resume")
+CONTEXT = {"name": 32, "when": 24, "amount": 24, "day": 9}
+WAITING = "Waiting for the feeder…"
+NOT_SENT = "Not sent"
+# Refusals the person can act on; every other one is "Try again."
+NOT_SENT_DETAIL = {
+    "offline": "The feeder is offline.",
+    "busy": "The feeder is busy. Try again in a moment.",
+}
+FEED_NOT_SENT_DETAIL = {
+    "rate_limited": "Too soon after the last feed. Try again in a moment.",
+    "cap_reached": "Feeding limit reached. Try again later.",
+}
+NOT_ALLOWED = ("not_granted", "guest_not_allowed", "not_shared", "needs_ticket", "bad_ticket", "needs_screen",
+               "control_not_approved", "writes_disabled")
+# Bold word while it's on its way ("Sending…"), once seen, and when the feeder didn't take it.
+PENDING = {"feed": "Sending…", "meal_save": "Saving…", "meal_remove": "Removing…",
+           "pause": "Pausing {day}…", "resume": "Resuming {day}…", None: "Sending…"}
+DONE = {"feed": "Fed", "meal_save": "Saved", "meal_remove": "Removed", "pause": "Paused", "resume": "Resumed",
+        None: "Done"}
+NOT_DONE = {"feed": "Not fed", "meal_save": "Not saved", "meal_remove": "Not removed", "pause": "Not paused",
+            "resume": "Not resumed", None: "Not done"}
+UNCONFIRMED = {
+    "feed": "The feeder didn't report back. Check the bowl before feeding again.",
+    "meal_save": "The schedule may not have changed. Refresh to check.",
+    "meal_remove": "The schedule may not have changed. Refresh to check.",
+    "pause": "{day} may not be paused. Refresh to check.",
+    "resume": "{day} may still be paused. Refresh to check.",
+    None: "The feeder didn't report back. Refresh to check.",
+}
+# A day the page didn't name.
+SOME_DAY = {"pause": "That day", "resume": "That day"}
+
+
+def context(query):
+    """What the page calls the command (meal name, day, time, amount), checked and capped."""
+    out = {}
+    for key, limit in CONTEXT.items():
+        value = " ".join(str(query.get(key) or "").split())[:limit]
+        if value and value.isprintable():
+            out[key] = value
+    if out.get("day") not in reads.domain.DAY_NAMES:
+        out.pop("day", None)
+    return out
+
+
+def _seen(kind, portions, ctx):
+    if kind == "feed":
+        amount = f"{portions} portion{'s' if portions != 1 else ''}" if type(portions) is int else ""
+        return " · ".join(part for part in (amount, amount and ctx.get("amount")) if part)
+    if kind == "meal_save":
+        return " · ".join(part for part in (ctx.get("name"), ctx.get("when")) if part)
+    if kind == "meal_remove":
+        return ctx.get("name", "")
+    if kind == "pause":
+        return f"No meals on {ctx['day']}." if "day" in ctx else "No meals that day."
+    if kind == "resume":
+        return f"{ctx['day']}'s meals are back on." if "day" in ctx else "That day's meals are back on."
+    return ""
+
+
+def _not_sent(kind, reason):
+    if reason in NOT_SENT_DETAIL:
+        return NOT_SENT_DETAIL[reason]
+    if kind == "feed" and reason in FEED_NOT_SENT_DETAIL:
+        return FEED_NOT_SENT_DETAIL[reason]
+    if reason in NOT_ALLOWED:
+        return "Not allowed from here."
+    return "Try again."
+
+
+def words(kind, state, reason, portions=None, ctx=None):
+    """``{tone, words, detail}`` for a command of ``kind`` in ``state``. Tone: pending (neutral, a
+    spinner), good (green), warn (amber), bad (red) or neutral."""
+    kind = kind if kind in KINDS else None
+    ctx = ctx or {}
+    day = ctx.get("day")
+    fill = {"day": day or SOME_DAY.get(kind, "")}
+    if state == "accepted":
+        text = ("pending", PENDING[kind].format(day=day) if day else PENDING[kind].replace(" {day}", ""), "")
+    elif state == "dispatched":
+        text = ("pending", "Sent", WAITING)
+    elif state == "observed":
+        text = ("good", DONE[kind], _seen(kind, portions, ctx))
+    elif state == "timed_out":
+        text = ("warn", "Not confirmed", UNCONFIRMED[kind].format(**fill))
+    elif state == "refused":
+        text = ("bad", NOT_SENT, _not_sent(kind, reason))
+    elif state == "failed" and reason == "superseded":
+        # A newer request took its place: nothing went wrong.
+        text = ("neutral", "Replaced", "A newer request took its place.")
+    else:
+        text = ("bad", NOT_DONE[kind], "The feeder didn't take it. Try again.")
+    return dict(zip(("tone", "words", "detail"), text, strict=True))
+
+
+def result(res, kind=None, portions=None, ctx=None):
+    """A :class:`~bdh_sdk.appliances.CommandResult` and the words the page shows for it."""
+    return {**res.to_dict(), "final": res.final, "text": words(kind, res.state, res.reason, portions, ctx)}
 
 
 def _hub(key):
@@ -105,11 +205,29 @@ def state(request):
         default = str(reads.config.setting("device_id", "") or "")
     except reads.AppError:
         default = ""
+    admin = is_admin(request)
     return JsonResponse({
         "account": current["account"], "feeders": feeders, "default": default,
-        "now": time.time(), "updated_at": current["updated_at"], "stale": current["stale"], "error": current["error"],
-        "is_admin": is_admin(request), "night": is_night(), "hub_zone": hub_zone(), "clock_24h": not twelve,
+        "now": time.time(), "updated_at": current["updated_at"], "stale": current["stale"],
+        "error": account_error(current, admin),
+        "is_admin": admin, "night": is_night(), "hub_zone": hub_zone(), "clock_24h": not twelve,
     })
+
+
+GUEST_ERROR = "Feeding isn't available here right now. Scheduled meals still happen."
+# Words that are only for an admin: where to fix it, or the hub's own parts.
+ADMIN_ONLY = ("settings", "admin", "connector", "sign in", "sign-in", "account")
+
+
+def account_error(current, admin):
+    """The notice at the top. An admin is told what to fix and where; a guest that feeding isn't
+    available here, never the admin's steps."""
+    error = current["error"] or ""
+    if admin or not error:
+        return error
+    if current["account"] in ("not_configured", "signed_out") or any(w in error.lower() for w in ADMIN_ONLY):
+        return GUEST_ERROR
+    return error
 
 
 @require_GET
@@ -125,4 +243,7 @@ def command_status(request, command_id):
         log.info("Command status unavailable (%s)", exc.code)
         return JsonResponse({"error": "The hub couldn't say."}, status=503)
     portions = request.GET.get("portions")
-    return JsonResponse(result(res, int(portions) if portions in ("1", "2", "3", "4", "5") else None))
+    kind = request.GET.get("kind")
+    return JsonResponse(result(res, kind if kind in KINDS else None,
+                               int(portions) if portions in ("1", "2", "3", "4", "5") else None,
+                               context(request.GET)))

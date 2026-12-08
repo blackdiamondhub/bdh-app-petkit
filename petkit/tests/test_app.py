@@ -411,7 +411,8 @@ class PageGuardTests(SimpleTestCase):
             names += re.findall(r'node\("\w+", [^,]+, "([^"]+)"\)', text)
             for token in " ".join(names).split():
                 with self.subTest(file=name, token=token):
-                    self.assertTrue(token.startswith("pk") or token in self.allowed, token)
+                    # Font Awesome icon classes are the runtime's own icon set, which Bootstrap doesn't style.
+                    self.assertTrue(token.startswith(("pk", "fa-")) or token in self.allowed, token)
         css = (self.root / "static/petkit/app.css").read_text()
         for token in set(re.findall(r"\.([a-zA-Z][\w-]*)", re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL))):
             with self.subTest(css=token):

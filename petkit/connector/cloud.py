@@ -33,6 +33,12 @@ for _module in ("client", "command", "containers", "feeder_container"):
     logging.getLogger(f"pypetkitapi.{_module}").setLevel(logging.CRITICAL)
 
 
+# Where an admin fixes the account: the hub's Settings page lists each app's settings under "Apps".
+SETTINGS = "Settings → Apps → PetKit"
+SIGNED_OUT = f"Sign in to PetKit in {SETTINGS}."
+SIGN_IN_FAILED = f"PetKit sign-in failed. Check the account and region in {SETTINGS}."
+
+
 class CloudError(Exception):
     pass
 
@@ -243,7 +249,7 @@ class StrictClient(PetKitClient):
                 PetkitAuthenticationError, PetkitAuthenticationUnregisteredEmailError,
                 PetkitSessionExpiredError,
             )):
-                raise AuthenticationError("PetKit sign-in failed. Check the account and region in admin settings.")
+                raise AuthenticationError(SIGN_IN_FAILED)
             raise IncompleteRefresh("PetKit returned an incomplete update. Controls are unavailable.")
         return True
 
@@ -297,9 +303,9 @@ class Bridge:
     async def _connect(self, current):
         email, password, region = current
         if not email or not password:
-            raise AuthenticationError("Set the PetKit account in hub admin settings.")
+            raise AuthenticationError(SIGNED_OUT)
         if not re.fullmatch(r"[A-Z]{2}", region):
-            raise AuthenticationError("Use a two-letter PetKit account country code in admin settings.")
+            raise AuthenticationError(f"Use a two-letter PetKit account country code in {SETTINGS}.")
         if current != self._credentials:
             if self._session is not None:
                 await self._session.close()
@@ -332,7 +338,7 @@ class Bridge:
             self._client = None
             self._login_after = time.monotonic() + 60
             log.warning("PetKit authentication failed (%s)", type(exc).__name__)
-            raise AuthenticationError("PetKit sign-in failed. Check the account and region in admin settings.") from None
+            raise AuthenticationError(SIGN_IN_FAILED) from None
         except (PypetkitError, aiohttp.ClientError, TimeoutError, ValidationError) as exc:
             log.warning("PetKit request failed (%s)", type(exc).__name__)
             raise CloudError("PetKit could not confirm the request. It will not be retried automatically.") from None

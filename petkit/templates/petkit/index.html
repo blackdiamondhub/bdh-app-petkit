@@ -35,25 +35,28 @@
           <div class="pk-chips" id="chips" role="radiogroup" aria-labelledby="feed-heading">
             {% for count in "12345" %}<button type="button" class="pk-chip" role="radio" aria-checked="false" tabindex="-1" data-portions="{{ count }}" disabled><b>{{ count }}</b><small></small></button>{% endfor %}
           </div>
-          <p class="pk-note pk-connect" id="connect-note" hidden><svg class="pk-warn" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 21h20L12 3z" fill="currentColor"/><path d="M12 10v5M12 18v.01" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/></svg><span id="connect-text"></span></p>
-          <button type="button" id="feed-go" class="pk-button pk-feed-go" disabled><span class="pk-go-label">Loading</span><span class="pk-go-sub" hidden></span></button>
+          <p class="pk-note pk-why" id="feed-why" role="status" hidden><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i><span id="feed-why-text"></span></p>
+          <button type="button" id="feed-go" class="pk-button pk-feed-go" disabled><span class="pk-go-label">Feed 1 portion</span><span class="pk-go-sub" hidden></span></button>
           <div class="pk-result" id="result" role="status" aria-live="polite" hidden></div>
         </section>
       </article>
       <div class="pk-stack">
-        <article class="pk-card pk-next"><p class="pk-eyebrow">Next meal</p><p class="pk-meal-time" id="next-time">--:--</p>
+        <article class="pk-card pk-next"><p class="pk-eyebrow">Next meal</p>
+          <p class="pk-paused-today" id="next-paused" hidden><span class="pk-day-chip">Paused today</span></p>
+          <p class="pk-meal-time" id="next-time">--:--</p>
           <h3 id="next-name"></h3><p class="pk-muted" id="next-detail"></p></article>
       </div>
     </div>
   </section>
   <section id="schedule" role="tabpanel" aria-labelledby="tab-schedule" hidden>
     <div class="pk-card">
-      <div class="pk-row pk-toolbar"><label>Day <select id="schedule-day" aria-label="Schedule weekday">
+      <div class="pk-row pk-toolbar"><div class="pk-day"><label>Day <select id="schedule-day" aria-label="Schedule weekday">
         <option value="1">Sunday</option><option value="2">Monday</option><option value="3">Tuesday</option>
         <option value="4">Wednesday</option><option value="5">Thursday</option><option value="6">Friday</option><option value="7">Saturday</option>
-      </select></label><div class="pk-actions" id="schedule-actions" hidden><button type="button" class="pk-button pk-secondary" id="pause-day">Pause day</button>
+      </select></label><span class="pk-day-chip" id="day-paused" hidden>Paused</span></div><div class="pk-actions" id="schedule-actions" hidden><button type="button" class="pk-button pk-secondary" id="pause-day">Pause day</button>
         <button type="button" class="pk-button" id="add-meal">Add meal</button></div></div>
       <p class="pk-muted" id="schedule-note"></p>
+      <div class="pk-result" id="schedule-result" role="status" aria-live="polite" hidden></div>
       <div id="meal-list"></div>
     </div>
   </section>

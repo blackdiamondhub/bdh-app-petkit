@@ -49,8 +49,27 @@
   let noSheet = false;
   let clockOffset = 0;
   let originalSeconds = null;
-  // Requests made from this page, newest first: {command_id, portions, at, text, final}.
+  // Requests made from this page, newest first:
+  // {command_id, key, kind, slot, portions, ctx, row, day, at, text, final}.
   const mine = [];
+  // A result shows under the control that sent it, on that tab: feeding on Today, schedule
+  // changes and pauses at the top of the Schedule list.
+  const SLOTS = { today: "result", schedule: "schedule-result" };
+  const ICONS = { good: "fa-circle-check", warn: "fa-triangle-exclamation", bad: "fa-circle-xmark" };
+  // An amber or red result stays until the next action or this long.
+  const CLEAR_AFTER = 10000;
+  const clearTimers = {};
+  const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  // The first words, until the hub's own answer comes back (views.PENDING has the same).
+  const SENDING = { feed: () => "Sending…", meal_save: () => "Saving…", meal_remove: () => "Removing…",
+    pause: (ctx) => `Pausing ${ctx.day}…`, resume: (ctx) => `Resuming ${ctx.day}…` };
+  const latestIn = (slot) => mine.find((entry) => entry.slot === slot);
+  const pending = (slot) => mine.some((entry) => entry.slot === slot && !entry.final);
+  // While a request is open, what it would change keeps what the feeder last reported.
+  const held = {};
+  // A feed the hub turned away because the feeder is offline: the badge says Offline until a
+  // newer status comes in. key -> the status time it was seen against.
+  const offlineAt = {};
   const go = $("feed-go");
   const chips = Array.from(document.querySelectorAll(".pk-chip"));
   const day = () => Number($("schedule-day").value);
@@ -87,7 +106,17 @@
     const find = (id) => latest.feeders.find((entry) => entry.id === id);
     return find(selected) || find(latest.default) || latest.feeders[0];
   }
+  // The feeder as the page shows it: while a request is open, as it was when it was sent.
+  function stable(device) {
+    for (const slot of ["schedule", "today"]) {
+      if (device && pending(slot) && held[slot] && held[slot].id === device.id) return held[slot];
+    }
+    return device;
+  }
   const connected = (device) => Boolean(device && device.hub === "connected" && device.key);
+  const offline = (device) => Boolean(device && (device.online === false ||
+    (device.key in offlineAt && ((latest && latest.updated_at) || 0) <= offlineAt[device.key])));
+  const atText = (left) => hubTime(new Date((now() + left) * 1000), { hour: "numeric", minute: "2-digit" });
   const cupsFor = (device, count) => {
     const choice = device && device.feed.choices.find((entry) => entry.portions === count);
     return choice ? choice.cups : null;
@@ -99,45 +128,57 @@
     at = Math.max(at, local);
     return at ? Math.max(0, Math.ceil(at - now())) : 0;
   }
-  // Why the feed button can't feed right now, as its label; null when it can.
+  // Why the feed button can't feed right now: null when it can, else {line}, the amber line above
+  // the button ("" when the reason shows elsewhere, e.g. the notice at the top, or needs no words).
+  // The button itself never says why: it keeps "Feed N portions", dimmed.
   function blocked() {
-    if (!latest) return loading ? "Loading" : "Not ready";
+    if (!latest || latest.error) return { line: "" };
     const device = feeder();
-    if (!device) return "Not ready";
-    if (!connected(device)) return "Waiting to connect";
-    if (noSheet || !hasSheet()) return "Open on the hub to feed";
-    if (asking) return "Waiting for the hub";
-    if (device.online === false) return "Feeder offline";
+    if (!device) return { line: "" };
+    if (!connected(device)) {
+      return { line: latest.is_admin ? "Connect this feeder in Settings → Connectors to feed from here." :
+        "Feeding isn't available here right now." };
+    }
+    if (noSheet || !hasSheet()) return { line: "Open PetKit from the home screen to feed." };
+    if (asking) return { line: "" };
+    if (offline(device)) return { line: "The feeder is offline." };
     const left = waitFor(device);
-    if (left > COUNTDOWN) return `Limit reached · try at ${hubTime(new Date((now() + left) * 1000), { hour: "numeric", minute: "2-digit" })}`;
-    if (left > 0) return `Next feed ${clock(left)}`;
-    if (latest.stale || latest.error) return "Not ready";
-    if (!device.supported) return "Not supported";
-    if (device.feeding === true) return "Feeding now";
-    if (!device.can_feed) return "Not ready";
+    if (left > COUNTDOWN) return { line: `Feeding limit reached. Try again at ${atText(left)}.` };
+    if (left > 0) return { line: `Next feed in ${clock(left)}.` };
+    if (latest.stale) return { line: "" };
+    if (!device.supported) return { line: "This feeder can't be fed from here." };
+    if (device.feeding === true) return { line: "The feeder is feeding now." };
+    if (!device.can_feed) return { line: "The feeder isn't ready to feed." };
     return null;
   }
   function renderFeed() {
     const device = feeder();
     const usable = Boolean(device && connected(device) && device.supported);
-    if (device && !picked) chosen = device.feed.last_portions;
+    // While this page's feed is open, the button and chips keep what was asked for, held.
+    const busy = pending("today");
+    if (device && !picked && !busy) chosen = device.feed.last_portions;
     chips.forEach((chip) => {
       const count = Number(chip.dataset.portions);
       chip.setAttribute("aria-checked", String(count === chosen));
       chip.tabIndex = count === chosen ? 0 : -1;
-      chip.disabled = !usable || asking;
+      chip.disabled = !usable || asking || busy;
       chip.querySelector("small").textContent = cupsFor(device, count) || "";
     });
     $("portion-cups").textContent = device && device.feed.portion_cups ? `1 portion = ${device.feed.portion_cups}` : "";
-    const why = blocked();
-    go.querySelector(".pk-go-label").textContent = why || `Feed ${portionsText(chosen)}`;
+    const why = busy ? null : blocked();
+    const line = why ? why.line : "";
+    $("feed-why-text").textContent = line;
+    $("feed-why").hidden = !line;
+    go.querySelector(".pk-go-label").textContent = `Feed ${portionsText(chosen)}`;
     const sub = go.querySelector(".pk-go-sub");
-    sub.textContent = why ? "" : (cupsFor(device, chosen) || "");
+    sub.textContent = cupsFor(device, chosen) || "";
     sub.hidden = !sub.textContent;
-    go.disabled = Boolean(why);
+    go.disabled = Boolean(why) || busy || asking;
+    go.classList.toggle("pk-busy", busy);
+    go.setAttribute("aria-busy", String(busy));
   }
   function choose(count, focus) {
-    if (asking) return;
+    if (asking || pending("today")) return;
     chosen = count;
     picked = true;
     renderFeed();
@@ -153,27 +194,50 @@
     });
   });
 
-  // The result line under the button, in the hub's words (icon, words, tone, detail).
-  function showResult(text) {
-    const box = $("result");
+  // A result line under the control that sent the request: an icon in its colour (a spinner while
+  // pending), the state word in bold, then the detail. Amber and red clear after CLEAR_AFTER.
+  function showResult(slot, text) {
+    const box = $(SLOTS[slot]);
+    clearTimeout(clearTimers[slot]);
     clear(box);
-    if (!text) { box.hidden = true; return; }
+    if (!text) { box.hidden = true; delete box.dataset.tone; return; }
     box.dataset.tone = text.tone;
+    if (text.tone === "pending") box.appendChild(node("span", "", "pk-spinner"));
+    else if (ICONS[text.tone]) {
+      const icon = node("i", "", `fa-solid ${ICONS[text.tone]} pk-ricon`);
+      icon.setAttribute("aria-hidden", "true");
+      box.appendChild(icon);
+    }
     box.appendChild(node("strong", text.words));
-    if (text.detail) box.appendChild(node("span", ` ${text.detail}`, "pk-muted"));
+    if (text.detail) box.appendChild(node("span", ` ${text.detail}`, "pk-detail"));
     box.hidden = false;
+    if (text.tone === "warn" || text.tone === "bad") {
+      clearTimers[slot] = setTimeout(() => showResult(slot, null), CLEAR_AFTER);
+    }
+  }
+  function showAll(text) { Object.keys(SLOTS).forEach((slot) => showResult(slot, text)); }
+  function rerender() { if (latest) render(); else renderFeed(); }
+  // The command's status, worded for what it was (kind) and what to call it (ctx).
+  function statusUrl(entry) {
+    const query = new URLSearchParams({ kind: entry.kind });
+    if (entry.portions) query.set("portions", String(entry.portions));
+    Object.keys(entry.ctx || {}).forEach((key) => { if (entry.ctx[key]) query.set(key, entry.ctx[key]); });
+    return `${app.dataset.commandUrl.replace("ID", encodeURIComponent(entry.command_id))}?${query}`;
   }
   // Follow one command until the hub says it's final; "Fed" only when the feeder's own
   // record shows it (the connector reports it against this command).
   async function follow(entry) {
     for (let tries = 0; tries < 120 && !entry.final; tries += 1) {
       try {
-        const res = await request(`${app.dataset.commandUrl.replace("ID", encodeURIComponent(entry.command_id))}?portions=${entry.portions || ""}`);
+        const res = await request(statusUrl(entry));
+        const was = JSON.stringify(entry.text);
         entry.text = res.text;
         entry.final = res.final;
         entry.at = res.at || entry.at;
-        if (mine[0] === entry) showResult(res.text);
-        renderRequests();
+        if (res.state === "refused" && res.reason === "offline") offlineAt[entry.key] = (latest && latest.updated_at) || 0;
+        if (latestIn(entry.slot) === entry && (entry.final || JSON.stringify(res.text) !== was)) showResult(entry.slot, res.text);
+        if (entry.final) rerender();
+        else renderRequests();
       } catch (error) {
         // Keep the last answer; the hub still has the request.
       }
@@ -182,40 +246,54 @@
     refresh();
   }
   // Sheet errors the page explains; "cancelled" (the person let go) says nothing.
-  function sheetError(error, what) {
+  function sheetError(error, kind, slot) {
     const code = error && error.code;
     if (code === "cancelled") return;
     if (code === "no_shell") { noSheet = true; return; }
-    if (code === "timeout") { message("notice", `The hub didn't answer. Check History before trying again.`); return; }
-    if (code === "rate_limited" && typeof error.retry_after === "number") {
-      showResult({ tone: "neutral", words: "Not allowed: too soon", detail: `Try again in ${clock(Math.ceil(error.retry_after))}.` });
+    if (code === "timeout") {
+      showResult(slot, { tone: "warn", words: "Not confirmed", detail: "Check History before trying again." });
       return;
     }
-    showResult({ tone: "neutral", words: `Not ${what}`, detail: (error && error.message) || "The hub refused it." });
+    if (code === "rate_limited" && typeof error.retry_after === "number") {
+      const left = Math.ceil(error.retry_after);
+      const detail = kind !== "feed" ?
+        (left > COUNTDOWN ? `Try again at ${atText(left)}.` : `Try again in ${clock(left)}.`) :
+        left > COUNTDOWN ? `Feeding limit reached. Try again at ${atText(left)}.` :
+          `Too soon after the last feed. Try again in ${clock(left)}.`;
+      showResult(slot, { tone: "bad", words: "Not sent", detail });
+      return;
+    }
+    // Never the hub's own message: it can name reasons a guest shouldn't see.
+    showResult(slot, { tone: "bad", words: "Not sent", detail: "Try again." });
   }
-  async function ask(device, control, value, what, portions) {
-    if (asking) return;
+  // kind: feed, meal_save, meal_remove, pause or resume (the words its result is shown in);
+  // slot: the tab it came from. extra: {portions, ctx, row, day}.
+  async function ask(device, control, value, kind, slot, extra = {}) {
+    if (asking || pending(slot)) return;
     asking = true;
-    showResult(null);
-    renderFeed();
+    showResult(slot, null);
+    const before = JSON.parse(JSON.stringify(device));
+    rerender();
     try {
       const res = await window.bdh.confirm({ key: device.key, control, value, request_id: newId() });
-      const entry = { command_id: res.command_id, portions, at: now(), final: false,
-        text: { tone: "pending", words: "Sending", detail: "" }, what };
+      held[slot] = before;
+      const entry = { command_id: res.command_id, key: device.key, kind, slot, at: now(), final: false,
+        ctx: {}, ...extra };
+      entry.text = { tone: "pending", words: SENDING[kind](entry.ctx), detail: "" };
       mine.unshift(entry);
-      showResult(entry.text);
+      showResult(slot, entry.text);
       follow(entry);
     } catch (error) {
-      sheetError(error, what);
+      sheetError(error, kind, slot);
     } finally {
       asking = false;
-      renderFeed();
+      rerender();
     }
   }
   go.addEventListener("click", () => {
     const device = feeder();
-    if (blocked() || !device) return;
-    ask(device, "feed", chosen, "sent", chosen);
+    if (blocked() || pending("today") || !device) return;
+    ask(device, "feed", chosen, "feed", "today", { portions: chosen, ctx: { amount: cupsFor(device, chosen) || "" } });
   });
 
   function canEdit() {
@@ -224,42 +302,57 @@
       device.online === true && device.plan_editable && hasSheet() && !noSheet);
   }
   function renderSchedule() {
-    const device = feeder();
-    ((device && device.amount_choices) || []).forEach((choice) => {
+    const live = feeder();
+    const device = stable(live);
+    ((live && live.amount_choices) || []).forEach((choice) => {
       const option = $("meal-portions").querySelector(`option[value="${choice.portions}"]`);
       if (option) option.textContent = choice.label;
     });
     const editable = canEdit();
-    // Hidden, not greyed, when they can't be used here.
+    // Hidden, not greyed, when they can't be used here; held while a change is open.
+    const busy = pending("schedule");
+    const open = busy ? latestIn("schedule") : null;
     $("schedule-actions").hidden = !editable;
+    $("schedule-actions").setAttribute("aria-busy", String(busy));
     const dayState = device && device.plan_days.find((entry) => entry.day === day());
-    $("pause-day").textContent = dayState && dayState.paused ? "Resume day" : "Pause day";
-    $("schedule-note").textContent = !device ? "No schedule from PetKit yet." :
-      `Times are ${device.zone_label}${dayState && dayState.paused ? " · Paused" : ""}`;
+    const paused = Boolean(dayState && dayState.paused);
+    const pause = $("pause-day");
+    pause.textContent = paused ? "Resume day" : "Pause day";
+    pause.disabled = busy;
+    pause.classList.toggle("pk-busy", Boolean(open && open.day === day() && (open.kind === "pause" || open.kind === "resume")));
+    $("add-meal").disabled = busy;
+    $("day-paused").hidden = !paused;
+    $("schedule-note").textContent = !device ? "No schedule from PetKit yet." : `Times are ${device.zone_label}`;
     const list = $("meal-list");
     clear(list);
     const rows = device ? device.schedule.filter((meal) => meal.day === day()) : [];
     if (!rows.length) list.appendChild(node("p", "No meals this day.", "pk-note"));
     rows.forEach((meal) => {
-      const row = node("div", "", "pk-meal-row");
+      const row = node("div", "", `pk-meal-row${meal.paused ? " pk-paused" : ""}`);
       row.appendChild(node("span", timeText(meal.time), "pk-meal-clock"));
       const detail = node("div", "", "pk-grow");
-      detail.append(node("strong", meal.name),
-        node("p", `${withCups(meal.amount, meal.cups)}${meal.paused ? " · Paused" : ""}`, "pk-muted"));
+      detail.append(node("strong", meal.name), node("p", withCups(meal.amount, meal.cups), "pk-muted"));
       row.appendChild(detail);
+      if (meal.paused) row.appendChild(node("span", "Paused", "pk-day-chip"));
+      // The row being changed keeps its old values, with a spinner, until the hub's answer.
+      if (open && open.row && open.row.day === meal.day && open.row.seconds === meal.seconds) {
+        row.appendChild(node("span", "", "pk-spinner"));
+      }
       if (editable) {
         const actions = node("div", "", "pk-actions");
         actions.append(button("Edit", () => openMeal(meal)),
-          button("Remove", () => change({ operation: "remove", day: day(), original_seconds: meal.seconds })));
+          button("Remove", () => change({ operation: "remove", day: day(), original_seconds: meal.seconds },
+            "meal_remove", { ctx: { name: meal.name }, row: { day: meal.day, seconds: meal.seconds } })));
+        actions.querySelectorAll("button").forEach((entry) => { entry.disabled = busy; });
         row.appendChild(actions);
       }
       list.appendChild(row);
     });
   }
-  function change(edit) {
-    if (!canEdit()) return;
+  function change(edit, kind, extra) {
+    if (!canEdit() || pending("schedule")) return;
     const device = feeder();
-    ask(device, "petkit_schedule_edit", { change: edit, revision: device.plan_revision }, "saved", null);
+    ask(device, "petkit_schedule_edit", { change: edit, revision: device.plan_revision }, kind, "schedule", extra);
   }
   function renderRecords() {
     const device = feeder();
@@ -292,7 +385,8 @@
     rows.forEach((entry) => {
       const row = node("div", "", "pk-record-row");
       const detail = node("div", "", "pk-grow");
-      const title = entry.portions ? `Feed ${portionsText(entry.portions)}` : entry.what === "saved" ? "Schedule change" : "Request";
+      const title = entry.kind === "feed" ? `Feed ${portionsText(entry.portions)}` :
+        entry.kind ? "Schedule change" : "Request";
       detail.append(node("strong", title));
       if (entry.text && entry.text.detail) detail.appendChild(node("p", entry.text.detail, "pk-muted"));
       if (entry.at) detail.appendChild(node("p", hubTime(new Date(entry.at * 1000), { dateStyle: "medium", timeStyle: "short" }), "pk-muted"));
@@ -324,15 +418,6 @@
       pick.appendChild(option);
     });
   }
-  // A feeder the hub hasn't connected yet: readings show, feeding waits for an admin.
-  function renderConnect(device) {
-    const waiting = Boolean(device && !connected(device));
-    $("connect-note").hidden = !waiting;
-    if (!waiting) return;
-    $("connect-text").textContent = latest.is_admin ?
-      "Connect this feeder in Settings → Connectors to feed from here." :
-      "Feeding isn't available here right now.";
-  }
   function renderDevice() {
     const device = feeder();
     $("device-name").textContent = device ? device.model : "Feeder";
@@ -340,21 +425,26 @@
     const sub = device && name.toLowerCase() !== String(device.model || "").trim().toLowerCase() ? name : "";
     $("device-sub").textContent = sub;
     $("device-sub").hidden = !sub;
-    const online = !device || latest.stale ? "unknown" : device.online === true ? "yes" :
-      device.online === false ? "no" : "unknown";
+    // A feed just turned away as offline says Offline at once, until a newer status comes in.
+    const hinted = Boolean(device && device.key in offlineAt && (latest.updated_at || 0) <= offlineAt[device.key]);
+    const online = !device ? "unknown" : hinted ? "no" : latest.stale ? "unknown" :
+      device.online === true ? "yes" : device.online === false ? "no" : "unknown";
     $("online").dataset.online = online;
     $("online-text").textContent = { yes: "Online", no: "Offline", unknown: "Unknown" }[online];
     renderFood(device);
     $("desiccant").textContent = device && device.desiccant_days !== null ? `${device.desiccant_days} days left` : "Unknown";
-    const today = device && device.today;
+    // Today's count and the next meal keep what the feeder last reported while a request is open.
+    const view = stable(device);
+    const today = view && view.today;
     $("today-fact").hidden = !today;
     $("today-meals").textContent = today ? `${today.done} of ${today.planned} meal${today.planned === 1 ? "" : "s"}` : "";
-    const next = device && device.next_meal;
+    const pausedToday = Boolean(view && view.plan_days.some((entry) => entry.day === view.weekday && entry.paused));
+    $("next-paused").hidden = !pausedToday;
+    const next = view && view.next_meal;
     $("next-time").textContent = next ? timeText(next.time) : "--:--";
     $("next-name").textContent = next ? next.name : "No meal scheduled";
     $("next-detail").textContent = next ?
       `${next.is_today ? "" : `${next.day_name} · `}${withCups(next.amount, next.cups)}` : "";
-    renderConnect(device);
   }
   function render() {
     document.body.classList.toggle("theme-night", Boolean(latest.night));
@@ -437,17 +527,22 @@
       time: $("meal-clock").value, name: $("meal-name").value, portions: Number($("meal-portions").value) };
     if (originalSeconds !== null) edit.original_seconds = originalSeconds;
     $("meal-dialog").close();
-    change(edit);
+    const name = edit.name.trim() || "Meal";
+    const extra = { ctx: { name, when: `${DAY_NAMES[edit.day - 1].slice(0, 3)} ${timeText(edit.time)}` } };
+    if (originalSeconds !== null) extra.row = { day: edit.day, seconds: originalSeconds };
+    change(edit, "meal_save", extra);
   });
   $("add-meal").addEventListener("click", () => openMeal());
   $("pause-day").addEventListener("click", () => {
-    const current = feeder().plan_days.find((entry) => entry.day === day());
-    change({ operation: "pause", day: day(), paused: !current.paused });
+    const current = stable(feeder()).plan_days.find((entry) => entry.day === day());
+    const paused = Boolean(current && current.paused);
+    change({ operation: "pause", day: day(), paused: !paused }, paused ? "resume" : "pause",
+      { day: day(), ctx: { day: DAY_NAMES[day() - 1] } });
   });
   $("feeder-pick").addEventListener("change", (event) => {
     selected = event.target.value;
     picked = false;
-    showResult(null);
+    showAll(null);
     render();
   });
   $("schedule-day").addEventListener("change", renderSchedule);

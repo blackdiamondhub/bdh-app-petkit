@@ -91,7 +91,8 @@ def live(device, now=None):
     return {**device, "name": display_name(device.get("name"), model),
             "amount_choices": amount_choices(device.get("model_code")),
             "next_meal": next_meal(rows, now), "today": meals_today(rows, device.get("history") or [], now),
-            "zone_label": zone_label(zone, now)}
+            # Today in the feeder's zone, as the schedule numbers days (1 = Sunday).
+            "weekday": (now.weekday() + 1) % 7 + 1, "zone_label": zone_label(zone, now)}
 
 
 def feeder_zone(feeder):

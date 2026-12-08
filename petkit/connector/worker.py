@@ -99,7 +99,7 @@ def sync_once():
     current = cloud.credentials()
     account = cloud.account_hash(current)
     if not all(current[:2]):
-        snapshot.failure(account, "Connect your PetKit account in hub admin settings.", False)
+        snapshot.failure(account, reads.SIGNED_OUT, False)
         return []
     try:
         devices = cloud.bridge.call(cloud.read, current)
