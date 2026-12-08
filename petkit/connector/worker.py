@@ -1,0 +1,195 @@
+"""The connector's background poll: propose feeders, report the connected ones, settle sent feeds.
+
+Every feeder on the account is proposed to the hub (``register``) and stays
+``proposed`` until an admin connects it in Settings -> Connectors; only then
+is it reported, described and signalled. Nobody can feed a proposed feeder.
+
+A feed ``execute`` sent is *pending* until PetKit's feed log shows a
+dispensed record with the id PetKit returned for that request. Only that
+record is reported with ``command=cmd`` (the hub's "Fed"). No time window or
+amount is ever matched: a scheduled meal, a feed from the PetKit app or a
+late record never counts. Without a match the hub times the command out
+("Not confirmed"). While a feed is pending the poll runs every 15 s.
+"""
+
+import logging
+import os
+import threading
+import time
+
+from bdh_sdk import appliances as ap
+
+from . import cloud, contract, reads, snapshot
+
+log = logging.getLogger(__name__)
+
+APP_ID = "petkit"
+TYPE = "pet_feeder/1"
+POLL_S = 120
+FAST_POLL_S = 15
+# Feeds pending a matching record, by PetKit device id: [{"cmd", "record_id", "key", "until"}].
+_pending = {}
+_pending_lock = threading.Lock()
+# What this process last told the hub, so signals and descriptors are sent on change only.
+_said = {}
+
+FOOD_LOW = ap.Signal("food_low", "food_low", ap.CHECK, True, "PetKit: food is low",
+                     guest_text="The pet feeder is low on food.")
+OFFLINE = ap.Signal("offline", "offline", ap.CHECK, True, "PetKit: the feeder is offline")
+LOGIN = ap.Signal("login_expired", "login_expired", ap.PROBLEM, True, "PetKit: sign-in expired",
+                  howto=ap.HowTo("Sign in to PetKit again", (
+                      "Open Settings, then Apps, then PetKit.",
+                      "Check the PetKit email, password and country code, then Save.",
+                  )))
+
+
+def expect(device_id, cmd, record_id, key):
+    """``execute`` sent ``cmd``, and PetKit answered with ``record_id``: watch the feed log for it."""
+    with _pending_lock:
+        _pending.setdefault(str(device_id), []).append(
+            {"cmd": cmd, "record_id": str(record_id), "key": key, "until": cmd.observe_by})
+    poke()
+
+
+def pending():
+    with _pending_lock:
+        now = time.time()
+        for device_id in list(_pending):
+            _pending[device_id] = [p for p in _pending[device_id] if p["until"] > now]
+            if not _pending[device_id]:
+                del _pending[device_id]
+        return {d: list(items) for d, items in _pending.items()}
+
+
+def _settle(device, key):
+    """Report each pending feed whose own record shows dispensed; the rest keep waiting."""
+    waiting = pending().get(device["id"]) or []
+    if not waiting:
+        return
+    by_id = {row.get("record_id"): row for row in device.get("history") or [] if row.get("record_id")}
+    for item in waiting:
+        row = by_id.get(item["record_id"])
+        if row is None or row.get("outcome") != "Dispensed" or item["key"] != key:
+            continue
+        values = reads.values(device)
+        at = reads.domain.fed_at(row, reads.domain.zone_from(device.get("zone")))
+        values.update(last_fed_at=at, last_fed_portions=row.get("portions"))
+        if ap.report(key, values, command=item["cmd"]):
+            with _pending_lock:
+                items = _pending.get(device["id"]) or []
+                if item in items:
+                    items.remove(item)
+
+
+def _say(key, sig, active):
+    if _said.get((key, sig.code)) is active:
+        return
+    s = sig if active else ap.Signal(sig.code, sig.family, sig.severity, False, "")
+    if ap.signal(key, s):
+        _said[(key, sig.code)] = active
+
+
+def _known_keys(account):
+    regs = snapshot.get().get("registrations") or {}
+    return [r["key"] for (acct, _d), r in regs.items() if acct == account and r.get("key")]
+
+
+def sync_once():
+    """One pass over the account's feeders; the keys of the connected ones."""
+    current = cloud.credentials()
+    account = cloud.account_hash(current)
+    if not all(current[:2]):
+        snapshot.failure(account, "Connect your PetKit account in hub admin settings.", False)
+        return []
+    try:
+        devices = cloud.bridge.call(cloud.read, current)
+    except cloud.AuthenticationError as exc:
+        snapshot.failure(account, str(exc), False)
+        for key in _known_keys(account):
+            _say(key, LOGIN, True)
+        return []
+    except cloud.CloudError as exc:
+        log.warning("PetKit poll unavailable (%s)", type(exc).__name__)
+        snapshot.failure(account, str(exc), cloud.bridge.signed_in(current))
+        return []
+    snapshot.ok(account, devices)
+    keys = []
+    for entry in devices:
+        device = entry["public"]
+        reg = ap.register(
+            reads.local_id(account, device), TYPE, device["name"][:80] or "PetKit feeder",
+            identity={"brand": "PetKit", "model": device.get("model") or None,
+                      "serial": device.get("sn") or None, "firmware": device.get("firmware") or None},
+            extends=contract.ID)
+        snapshot.registered(account, device["id"], reg.status, reg.key)
+        if not reg.connected:
+            continue
+        keys.append(reg.key)
+        _settle(device, reg.key)
+        ap.report(reg.key, reads.values(device))
+        # Only the Fresh Element Solo's 1-5 portions are verified; every feeder says so.
+        if _said.get((reg.key, "describe")) is None and ap.describe(reg.key, {"feed": {"max": 5}}, contract.ID):
+            _said[(reg.key, "describe")] = True
+        _say(reg.key, LOGIN, False)
+        _say(reg.key, OFFLINE, device.get("online") is False)
+        _say(reg.key, FOOD_LOW, device.get("food_low") is True)
+    return keys
+
+
+# -- the thread ----------------------------------------------------------------------------------
+
+_wake = threading.Event()
+_synced = threading.Condition()
+_ticks = 0
+_started = None
+
+
+def poke():
+    _wake.set()
+
+
+def _tick():
+    global _ticks
+    try:
+        sync_once()
+    except Exception as exc:  # noqa: BLE001 - keep polling; never log upstream text
+        log.error("PetKit poll failed (%s)", type(exc).__name__)
+    finally:
+        with _synced:
+            _ticks += 1
+            _synced.notify_all()
+
+
+def refresh(timeout):
+    """Wait up to ``timeout`` seconds for a poll when the status is out of date."""
+    if _started is None or timeout <= 0:
+        return
+    saved = snapshot.get()
+    if saved.get("updated_at") and time.time() - saved["updated_at"] < reads.MAX_AGE:
+        return
+    with _synced:
+        seen = _ticks
+        _wake.set()
+        _synced.wait_for(lambda: _ticks > seen, timeout)
+
+
+def _run(stop):
+    while not stop.is_set():
+        _wake.clear()
+        _tick()
+        _wake.wait(FAST_POLL_S if pending() else POLL_S)
+
+
+def should_start():
+    """Only inside this app's container: never in tests, migrations or hub_smoke."""
+    return os.environ.get("BDH_APP_ID") == APP_ID
+
+
+def start():
+    """Start the poll thread once, when :func:`should_start`."""
+    global _started
+    if _started is not None or not should_start():
+        return None
+    _started = threading.Event()
+    threading.Thread(target=_run, args=(_started,), name="petkit-poll", daemon=True).start()
+    return _started

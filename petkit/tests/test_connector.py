@@ -1,0 +1,494 @@
+"""The PetKit connector against the SDK's fake hub, through the runtime's real signed execute endpoint.
+
+PetKit's cloud is replaced by ``FakeCloud`` (feeder state, feed log, plan),
+which reports every vendor read and write to a ``VendorDouble``: a write
+without a passed ``ap.preflight`` fails the test. The real ``cloud.Bridge``
+event-loop thread carries each call, as in the container.
+"""
+
+import ast
+import tempfile
+import threading
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+from bdh_sdk import appliances as ap
+from bdh_sdk.runtime import commands
+from bdh_sdk.testing import (
+    ExecuteHarness,
+    FakeAppliances,
+    VendorDouble,
+    assert_plugin_importable,
+)
+from django.test import SimpleTestCase
+from pypetkitapi.containers import Device
+from pypetkitapi.feeder_container import Feeder, FeederRecord, FeedPlan
+
+from petkit.connector import (
+    cloud,
+    contract,
+    domain,
+    gate,
+    reads,
+    snapshot,
+    worker,
+    write,
+)
+from petkit.plugin import spec
+
+PACKAGE = Path(__file__).resolve().parents[1]
+CREDENTIALS = ("fixture@example.invalid", "private-account-password", "US")
+ZONE = ZoneInfo("America/Los_Angeles")
+
+
+def plan():
+    return [{"repeats": day, "suspended": 0, "totalAmount": 20, "count": 1,
+             "items": [{"id": 28800, "time": 28800, "name": "Breakfast", "amount": 20,
+                        "petAmount": [], "deviceId": 123, "deviceType": 4}]}
+            for day in range(1, 8)]
+
+
+def record(record_id, seconds, amount=10, src=3, dispensed=True, day=None):
+    item = {"id": record_id, "name": "Extra", "time": seconds, "amount": amount, "src": src}
+    if dispensed:
+        item["state"] = {"errCode": 0, "result": 0, "realAmount": amount}
+    return day or datetime.now(ZONE).strftime("%Y%m%d"), item
+
+
+class FakeCloud:
+    """PetKit's cloud for one D4 feeder: what ``cloud.read`` / ``feed`` / ``save_plan`` see."""
+
+    def __init__(self, vendor):
+        self.vendor = vendor
+        self.model = "d4"
+        self.sn = "private-serial"
+        self.device_id = 123
+        self.state = {}
+        self.records = [record("old1", 30000, day="20261130")]
+        self.days = plan()
+        self.feed_answer = "f1"  # the record id PetKit answers with (None: no id)
+        self.dispense = True  # a sent feed shows up in the log as dispensed
+        self.fail_feed = None
+        self.feeds = []
+        self.saves = []
+
+    def entries(self):
+        blocks = {}
+        for day, item in self.records:
+            blocks.setdefault(day, []).append(item)
+        device = Feeder(
+            id=self.device_id, name="Kitchen feeder", firmware="1", hardware=1, sn=self.sn,
+            secret="private-device-secret", locale="America/Los_Angeles",
+            state={"pim": 1, "overall": 0, "food": 1, "feeding": 0, "desiccantLeftDays": 24, **self.state},
+            device_nfo=Device(createdAt=0, deviceId=self.device_id, deviceName="Kitchen feeder",
+                              deviceType=self.model, groupId=1, type=4, typeCode=0, uniqueId="private-unique"),
+            feed_plan=FeedPlan(feedDailyList=self.days),
+            device_records=FeederRecord(feed=[{"day": int(d), "items": items} for d, items in blocks.items()]),
+        )
+        raw = {"feedDailyList": [dict(d) for d in self.days], "userId": "private-user-id"}
+        return [{"public": domain.describe(device, raw), "plan": raw}]
+
+    async def read(self, client):
+        self.vendor.read("devices")
+        return self.entries()
+
+    async def feed(self, client, device_id, amount):
+        self.vendor.write("feed", amount)
+        self.feeds.append((device_id, amount))
+        if self.fail_feed is not None:
+            raise self.fail_feed
+        if self.dispense:
+            rid = self.feed_answer or f"auto{len(self.feeds)}"
+            self.records.append(record(rid, 30000 + 60 * len(self.feeds), amount))
+        return self.feed_answer
+
+    async def save_plan(self, client, device_id, days):
+        self.vendor.write("plan", days)
+        self.saves.append(days)
+        self.days = days
+
+
+class ConnectorCase(SimpleTestCase):
+    """A connected D4 feeder: proposed by ``sync_once``, connected by an admin, reported once."""
+
+    def setUp(self):
+        self.vendor = VendorDouble()
+        self.cloud = FakeCloud(self.vendor)
+        self.clock = [0.0]
+        self.gate = gate.Gate(Path(tempfile.mkdtemp(prefix="petkit-gate-")) / "gate.sqlite3",
+                              clock=lambda: self.clock[0])
+        self.gate.left("init")  # the store's creation starts its 2-minute floor
+        self.clock[0] = 10_000.0
+        bridge = cloud.Bridge()
+        bridge._connect = mock.AsyncMock(return_value=SimpleNamespace())
+        for target, attr, value in (
+            (cloud, "bridge", bridge), (cloud, "credentials", lambda: CREDENTIALS),
+            (cloud, "read", self.cloud.read), (cloud, "feed", self.cloud.feed),
+            (cloud, "save_plan", self.cloud.save_plan), (gate, "gate", self.gate),
+        ):
+            patcher = mock.patch.object(target, attr, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        bridge.call(lambda client: _noop(), CREDENTIALS)  # start the bridge loop outside any test timing
+        self.addCleanup(bridge._loop.call_soon_threadsafe, bridge._loop.stop)
+        snapshot.clear()
+        worker._said.clear()
+        worker._pending.clear()
+        self.addCleanup(worker._pending.clear)
+        self.hub = FakeAppliances("petkit")
+        self.harness = ExecuteHarness(spec, self.hub, vendor=self.vendor)
+        self.addCleanup(self.harness.close)
+        self.account = cloud.account_hash(CREDENTIALS)
+        self.local_id = reads.local_id(self.account, {"id": "123", "sn": "private-serial"})
+
+    def connect(self):
+        self.assertEqual(worker.sync_once(), [])
+        self.key = self.hub.connect(self.local_id, "kitchen_feeder")
+        self.assertEqual(worker.sync_once(), [self.key])
+        return self.key
+
+    def share_feed(self):
+        self.hub.share(self.key)
+        self.hub.appliances[self.key]["guests_can"] = ("feed",)
+
+    def feed(self, portions=1, principal="admin"):
+        return self.hub.confirm(self.key, "feed", portions, principal=principal)
+
+    def state(self, res):
+        out = self.hub.status(res["command_id"])
+        return out.state, out.reason
+
+
+async def _noop():
+    return None
+
+
+class ProposalTests(ConnectorCase):
+    def test_plugin_imports_cleanly(self):
+        assert_plugin_importable("petkit.plugin")
+
+    def test_feeders_are_proposed_until_an_admin_connects_them(self):
+        self.assertEqual(worker.sync_once(), [])
+        proposal = self.hub.proposals[("petkit", self.local_id)]
+        self.assertEqual((proposal["type"], proposal.get("extends")), ("pet_feeder/1", contract.ID))
+        self.assertEqual(self.hub.reports, [])  # nothing reported, described or signalled yet
+        self.assertEqual(reads.status()["feeders"][0]["hub"], "proposed")
+
+    def test_a_connected_feeder_is_reported_and_described_once(self):
+        key = self.connect()
+        values = self.hub.appliances[key]["values"]
+        self.assertIs(values["online"], True)
+        self.assertEqual(values["petkit_desiccant_days"], 24)
+        self.assertEqual(self.hub.appliances[key]["descriptor"], {"feed": {"max": 5}})
+        worker.sync_once()
+        self.assertEqual(sum(1 for r in self.hub.reports if r["op"] == "describe"), 1)
+
+    def test_the_local_id_pins_the_account_and_serial_but_never_the_email(self):
+        self.assertNotIn("fixture", self.local_id)
+        self.assertEqual(reads.parse_local_id(self.local_id), (self.account, "123", "privateserial"))
+
+    def test_signals_follow_the_feeder_and_are_sent_on_change_only(self):
+        # The first poll after a (re)start clears what an earlier process may have left raised.
+        key = self.connect()
+        self.cloud.state = {"pim": 0}
+        worker.sync_once()
+        worker.sync_once()
+        offline = [r for r in self.hub.reports if r["op"] == "signal" and r["signal"]["code"] == "offline"]
+        self.assertEqual([r["signal"]["active"] for r in offline], [False, True])
+        self.cloud.state = {}
+        worker.sync_once()
+        offline = [r for r in self.hub.reports if r["op"] == "signal" and r["signal"]["code"] == "offline"]
+        self.assertEqual([r["signal"]["active"] for r in offline], [False, True, False])
+        self.assertTrue(all(r["key"] == key for r in offline))
+
+    def test_a_failed_sign_in_raises_login_expired_for_known_feeders(self):
+        key = self.connect()
+
+        async def refused(client):
+            raise cloud.AuthenticationError("PetKit sign-in failed.")
+
+        with mock.patch.object(cloud, "read", refused):
+            self.assertEqual(worker.sync_once(), [])
+        login = [r for r in self.hub.reports if r["op"] == "signal" and r["signal"]["code"] == "login_expired"]
+        self.assertEqual([(r["key"], r["signal"]["active"]) for r in login], [(key, False), (key, True)])
+
+    def test_the_poll_starts_only_in_its_own_container(self):
+        with mock.patch.dict("os.environ", {"BDH_APP_ID": "someone_else"}):
+            self.assertFalse(worker.should_start())
+            self.assertIsNone(worker.start())
+
+
+class FeedTests(ConnectorCase):
+    def setUp(self):
+        super().setUp()
+        self.connect()
+
+    def test_a_feed_is_one_write_and_fed_only_on_its_own_record(self):
+        res = self.feed(2)
+        self.assertEqual(self.state(res), ("dispatched", None))
+        self.assertEqual(self.cloud.feeds, [("123", 20)])
+        self.assertEqual(self.hub.writes_permitted(res["command_id"]), 1)
+        self.assertEqual(self.gate.last_portions("123"), 2)
+        worker.sync_once()
+        self.assertEqual(self.state(res), ("observed", None))
+        self.assertEqual(self.hub.appliances[self.key]["values"]["last_fed_portions"], 2)
+
+    def test_a_same_amount_feed_from_elsewhere_never_counts(self):
+        # Negative control: PetKit answers "f1", but the only new dispensed record is another
+        # one of the same amount (the PetKit app, the button). That is never "Fed".
+        self.cloud.feed_answer = "f1"
+        self.cloud.dispense = False
+        res = self.feed(1)
+        self.cloud.records.append(record("elsewhere", 30100, 10))
+        worker.sync_once()
+        self.assertEqual(self.state(res), ("dispatched", None))
+        self.assertFalse(any(r.get("command_id") for r in self.hub.reports if r["op"] == "report"))
+        self.hub.advance(400)
+        self.assertEqual(self.state(res), ("timed_out", None))
+
+    def test_a_feed_without_a_record_id_is_never_reported_as_fed(self):
+        self.cloud.feed_answer = None
+        res = self.feed(1)
+        self.assertEqual(self.state(res), ("dispatched", None))
+        worker.sync_once()  # the feed is dispensed, but nothing ties it to the command
+        self.assertEqual(self.state(res), ("dispatched", None))
+        self.assertEqual(worker.pending(), {})
+        self.assertFalse(any(r.get("command_id") for r in self.hub.reports if r["op"] == "report"))
+
+    def test_a_feeder_that_cant_feed_refuses_without_writing_and_gives_the_cooldown_back(self):
+        cases = (
+            ({"pim": 0}, "d4", "offline"),
+            ({"feeding": 1}, "d4", "busy"),
+            ({"errorCode": "E7", "errorMsg": "jam"}, "d4", "device_refused"),
+            ({}, "d3", "device_refused"),
+        )
+        for state, model, reason in cases:
+            with self.subTest(reason=reason, model=model, state=state):
+                self.cloud.state, self.cloud.model = state, model
+                res = self.feed(1)
+                self.assertEqual(self.state(res), ("refused", reason))
+                self.assertEqual(self.vendor.writes, [])
+                self.assertEqual(self.gate.left("123"), 0)
+        self.cloud.state, self.cloud.model = {}, "d4"
+        res = self.feed(1)  # and the next one goes straight through
+        self.assertEqual(self.state(res), ("dispatched", None))
+
+    def test_the_cooldown_holds_across_principals_even_when_the_hub_allows_it(self):
+        self.share_feed()
+        first = self.feed(1, principal="admin")
+        self.assertEqual(self.state(first), ("dispatched", None))
+        self.hub.advance(130)  # the hub's own interval has passed; the feeder's hasn't
+        self.clock[0] += 60
+        second = self.feed(1, principal="guest")
+        self.assertEqual(self.state(second), ("refused", "busy"))
+        self.assertEqual(len(self.vendor.writes), 1)
+        self.clock[0] += 61
+        self.hub.advance(130)
+        third = self.feed(1, principal="guest")
+        self.assertEqual(self.state(third), ("dispatched", None))
+
+    def test_an_uncertain_send_keeps_the_cooldown(self):
+        self.cloud.fail_feed = TimeoutError()
+        self.harness.strict = False  # the runtime logs the exception and answers uncertain
+        res = self.feed(1)
+        self.assertNotIn(self.state(res)[0], ("refused", "observed"))
+        self.assertEqual(len(self.vendor.writes), 1)
+        self.assertEqual(self.vendor.violations, [])
+        self.assertGreater(self.gate.left("123"), 0)
+        self.cloud.fail_feed = None
+        self.hub.advance(130)
+        again = self.feed(1)
+        self.assertEqual(self.state(again), ("refused", "busy"))
+        self.assertEqual(len(self.vendor.writes), 1)
+
+    def test_a_second_attempt_never_writes_again(self):
+        self.hub.auto_dispatch = False
+        res = self.feed(1)
+        self.hub.dispatch(res["command_id"])
+        ref = self.hub.appliances[self.key]["ref"]
+        # The runtime's own claim store answers a repeat from the first attempt.
+        self.assertEqual(self.harness.send(ref, self.hub.begin(res["command_id"], force=True))["result"],
+                         "accepted")
+        # With that store lost and the cooldown over, the hub's permit refuses it, and the
+        # claim is given back.
+        self.clock[0] += 200
+        with mock.patch.object(commands, "_store",
+                               commands.ClaimStore(Path(self.harness._dir) / "lost.sqlite")):
+            answer = self.harness.send(ref, self.hub.begin(res["command_id"], force=True))
+        self.assertEqual(answer.get("reason"), "already_permitted")
+        self.assertEqual(len(self.vendor.writes), 1)
+        self.assertEqual(self.gate.left("123"), 0)
+
+    def test_write_without_preflight_fails_the_test(self):
+        # Negative control: if execute skipped the permit, these tests must notice.
+        with mock.patch.object(ap, "preflight", return_value=None), self.assertRaises(AssertionError) as caught:
+            self.feed(1)
+        self.assertIn("without a passed ap.preflight", str(caught.exception))
+
+    def test_a_refused_permit_sends_nothing_and_gives_the_cooldown_back(self):
+        self.hub.on_preflight = lambda payload: self.hub.bump_epoch(self.key)
+        res = self.feed(1)
+        self.assertEqual(self.state(res), ("refused", "authority_changed"))
+        self.assertEqual(self.vendor.writes, [])
+        self.assertEqual(self.gate.left("123"), 0)
+
+    def test_a_changed_account_or_feeder_is_refused_before_any_write(self):
+        with self.subTest("another account"):
+            with mock.patch.object(cloud, "credentials", lambda: ("other@example.invalid", "pw", "US")):
+                res = self.feed(1)
+            self.assertEqual(self.state(res), ("refused", "connector_changed"))
+            self.assertEqual(self.vendor.reads, 0 + self._sync_reads)
+        with self.subTest("signed out"):
+            with mock.patch.object(cloud, "credentials", lambda: ("", "", "US")):
+                res = self.feed(1)
+            self.assertEqual(self.state(res), ("refused", "connector_changed"))
+        with self.subTest("the feeder was swapped"):
+            self.cloud.sn = "another-serial"
+            res = self.feed(1)
+            self.assertEqual(self.state(res), ("refused", "connector_changed"))
+        with self.subTest("the feeder left the account"):
+            self.cloud.sn, self.cloud.device_id = "private-serial", 456
+            res = self.feed(1)
+            self.assertEqual(self.state(res), ("refused", "connector_changed"))
+        self.assertEqual(self.vendor.writes, [])
+        self.assertEqual(self.gate.left("123"), 0)
+
+    @property
+    def _sync_reads(self):
+        return 2  # the two polls in connect()
+
+    def test_more_than_the_feeder_takes_is_refused_by_the_hub_and_the_connector(self):
+        res = self.feed(6)  # within pet_feeder/1's 10, above the feeder's described 5
+        self.assertEqual(res["state"], "refused")
+        self.assertEqual(self.vendor.writes, [])
+        for bad in (6, 0, "1", True, 1.0):
+            with self.subTest(value=bad):
+                answer = write.execute(SimpleNamespace(local_id=self.local_id, key=self.key),
+                                         SimpleNamespace(control="feed", value=bad))
+                self.assertEqual(answer.reason, "invalid_value")
+        self.assertEqual(self.vendor.reads, self._sync_reads)
+
+    def test_two_feeds_at_once_claim_the_cooldown_once(self):
+        start = threading.Barrier(8)
+        won = []
+
+        def claim():
+            start.wait()
+            won.append(self.gate.claim("123"))
+
+        threads = [threading.Thread(target=claim) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sum(1 for w in won if w is not None), 1)
+
+
+class GateTests(SimpleTestCase):
+    def setUp(self):
+        self.clock = [0.0]
+        self.gate = gate.Gate(Path(tempfile.mkdtemp(prefix="petkit-gate-")) / "g.sqlite3",
+                              clock=lambda: self.clock[0])
+        self.gate.left("init")  # the store is created at 0, so its floor ends at COOLDOWN
+
+    def test_a_new_store_starts_cooling_down(self):
+        # The 0.2.x cooldown was in the app database: a feed just before the upgrade still counts.
+        self.assertEqual(self.gate.left("123"), gate.COOLDOWN)
+        self.assertIsNone(self.gate.claim("123"))
+        self.clock[0] = gate.COOLDOWN
+        self.assertIsNotNone(self.gate.claim("123"))
+
+    def test_release_never_undoes_a_newer_claim(self):
+        self.clock[0] = 1000
+        first = self.gate.claim("123")
+        self.gate.release("123", first)
+        self.assertEqual(self.gate.left("123"), 0)
+        stale = self.gate.claim("123")
+        self.clock[0] = 1200
+        newer = self.gate.claim("123")
+        self.assertIsNotNone(newer)
+        self.gate.release("123", stale)  # a late release of the older claim
+        self.assertEqual(self.gate.left("123"), gate.COOLDOWN)
+
+    def test_the_cooldown_survives_a_restart(self):
+        self.clock[0] = 1000
+        self.assertIsNotNone(self.gate.claim("123"))
+        again = gate.Gate(self.gate.path, clock=lambda: self.clock[0])
+        self.assertEqual(again.left("123"), gate.COOLDOWN)
+
+    def test_an_unusable_store_fails_closed(self):
+        blocker = Path(tempfile.mkdtemp()) / "file"
+        blocker.write_text("not a directory", encoding="utf-8")
+        for path in (blocker / "gate.sqlite3", Path(tempfile.mkdtemp()) / "bad\0name"):
+            with self.subTest(path=str(path)):
+                broken = gate.Gate(path, clock=lambda: 1000)
+                for method in (broken.claim, broken.left):
+                    with self.assertRaises(gate.GateError):
+                        method("123")
+
+
+class ScheduleTests(ConnectorCase):
+    def setUp(self):
+        super().setUp()
+        self.connect()
+
+    def change(self, revision):
+        return {"change": {"operation": "pause", "day": 1, "paused": True}, "revision": revision}
+
+    def test_a_schedule_edit_is_saved_once_against_the_revision_the_admin_saw(self):
+        res = self.hub.confirm(self.key, "petkit_schedule_edit", self.change(domain.revision(plan())))
+        self.assertEqual(self.state(res)[0], "dispatched")
+        self.assertEqual(len(self.cloud.saves), 1)
+        self.assertEqual(self.cloud.saves[0][0]["suspended"], 1)
+
+    def test_a_stale_revision_saves_nothing(self):
+        res = self.hub.confirm(self.key, "petkit_schedule_edit", self.change("stale"))
+        self.assertEqual(self.state(res), ("refused", "invalid_value"))
+        self.assertEqual(self.vendor.writes, [])
+
+    def test_guests_cant_edit_the_schedule(self):
+        self.share_feed()
+        res = self.hub.confirm(self.key, "petkit_schedule_edit", self.change(domain.revision(plan())),
+                               principal="guest")
+        self.assertEqual(res["state"], "refused")
+        self.assertEqual(self.vendor.writes, [])
+
+
+class SourceGuardTests(SimpleTestCase):
+    """Only ``connector/write.py`` sends to PetKit, and only through ``cloud``'s two write functions."""
+
+    WRITES = frozenset({"feed", "save_plan", "send_api_request"})
+
+    def calls(self, path):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", None)
+                if name in self.WRITES:
+                    yield name
+
+    def test_no_vendor_write_outside_execute(self):
+        allowed = {PACKAGE / "connector" / "write.py": {"feed", "save_plan"},
+                   PACKAGE / "connector" / "cloud.py": {"send_api_request"}}
+        for path in sorted(PACKAGE.rglob("*.py")):
+            if "tests" in path.parts or "migrations" in path.parts:
+                continue
+            with self.subTest(path=path.relative_to(PACKAGE).as_posix()):
+                self.assertLessEqual(set(self.calls(path)), allowed.get(path, set()))
+
+    def test_the_guard_sees_a_write(self):
+        # Negative control: the walker finds a write call in a module.
+        probe = Path(tempfile.mkdtemp()) / "probe.py"
+        probe.write_text("from petkit.connector import cloud\ncloud.feed(None, '1', 10)\n", encoding="utf-8")
+        self.assertEqual(list(self.calls(probe)), ["feed"])
+
+    def test_execute_is_the_spec_connector_and_the_ui_has_no_feed_path(self):
+        self.assertEqual(spec.connector, "petkit.connector")
+        ui = "\n".join(p.read_text(encoding="utf-8") for p in (PACKAGE / "ui").glob("*.py"))
+        self.assertNotIn("connector.write", ui)
+        self.assertNotIn("connector import write", ui)
+        self.assertNotIn("gate.claim", ui)

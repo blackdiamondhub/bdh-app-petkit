@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import hashlib
 import logging
 import re
 import threading
@@ -10,7 +11,6 @@ from datetime import datetime
 from http import HTTPMethod
 
 import aiohttp
-from django.conf import settings
 from pydantic import ValidationError
 from pypetkitapi.client import PetKitClient, PrepReq
 from pypetkitapi.command import FeederCommand
@@ -55,10 +55,56 @@ def credentials():
     )
 
 
+MANUAL_FEED_ENDPOINTS = frozenset({"saveDailyFeed", "save_dailyfeed"})
+
+
+def shape(value, depth=0):
+    """What a vendor answer looks like (types and key names only), safe to log."""
+    if isinstance(value, dict):
+        if depth >= 2:
+            return "dict"
+        return {str(k)[:40]: shape(v, depth + 1) for k, v in list(value.items())[:20]}
+    if isinstance(value, list):
+        return [shape(value[0], depth + 1)] if value else []
+    return type(value).__name__
+
+
+def record_id(response):
+    """The feed record id PetKit returned for one manual feed, or None.
+
+    Only an explicit id ties a later feed-log record to this request. With
+    none, the connector never reports the feed against the hub command, so
+    the hub shows "Not confirmed" rather than guessing from times or amounts.
+    """
+    if isinstance(response, dict):
+        for name in ("id", "recordId", "feedId"):
+            value = response.get(name)
+            if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
+                return str(value).strip()[:64]
+    elif isinstance(response, str) and 0 < len(response.strip()) <= 64 and response.strip() not in (
+            "success", "ok", "true", "True"):
+        return response.strip()
+    return None
+
+
+def account_hash(current=None):
+    """A short opaque id for the signed-in account (email and country), never the email itself.
+
+    It is part of every feeder's ``local_id``, so a feeder seen through another
+    account is a different, unconnected appliance, and ``execute`` refuses a
+    command when the account changed under a connected one.
+    """
+    email, _password, region = credentials() if current is None else current
+    text = f"{str(email or '').strip().lower()}|{str(region or '').strip().upper()}"
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 class SingleAttemptRequest(PrepReq):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.raw_plans = {}
+        # The manual-feed endpoint's own answer, which pypetkitapi throws away (it returns True).
+        self.feed_responses = {}
 
     async def _request_with_retry(self, *args, **kwargs):
         once = PrepReq._request_with_retry.retry_with(stop=stop_after_attempt(1), reraise=True)
@@ -66,9 +112,12 @@ class SingleAttemptRequest(PrepReq):
 
     async def request(self, *args, **kwargs):
         result = await super().request(*args, **kwargs)
-        if str(kwargs.get("url", "")).endswith("/feed"):
-            device_id = str((kwargs.get("params") or {}).get("deviceId", ""))
+        url = str(kwargs.get("url", ""))
+        device_id = str((kwargs.get("params") or {}).get("deviceId", ""))
+        if url.endswith("/feed"):
             self.raw_plans[device_id] = copy.deepcopy(result)
+        elif url.rsplit("/", 1)[-1] in MANUAL_FEED_ENDPOINTS:
+            self.feed_responses[device_id] = copy.deepcopy(result)
         return result
 
 
@@ -86,7 +135,7 @@ class StrictClient(PetKitClient):
             return await super()._fetch_device_data(device, data_class)
         feeder = self.petkit_entities.get(device.device_id)
         if not isinstance(feeder, Feeder):
-            raise IncompleteRefresh("PETKIT feeder details are missing.")
+            raise IncompleteRefresh("PetKit feeder details are missing.")
         response = await self.req.request(
             method=HTTPMethod.POST,
             url=f"{device.device_type}/{FeederRecord.get_endpoint(device.device_type)}",
@@ -98,7 +147,7 @@ class StrictClient(PetKitClient):
         elif isinstance(response, dict):
             record = FeederRecord(**response)
         else:
-            raise IncompleteRefresh("PETKIT returned invalid feeding history.")
+            raise IncompleteRefresh("PetKit returned invalid feeding history.")
         await self._handle_device_records(device, record, device.device_type)
 
     def _prepare_tasks(self, device_list, device_id=None):
@@ -115,13 +164,13 @@ class StrictClient(PetKitClient):
         results = await asyncio.gather(*tasks, return_exceptions=True)
         failures = [result for result in results if isinstance(result, BaseException)]
         if failures:
-            log.warning("PETKIT refresh incomplete (%s, %s)", label, type(failures[0]).__name__)
+            log.warning("PetKit refresh incomplete (%s, %s)", label, type(failures[0]).__name__)
             if isinstance(failures[0], (
                 PetkitAuthenticationError, PetkitAuthenticationUnregisteredEmailError,
                 PetkitSessionExpiredError,
             )):
-                raise AuthenticationError("PETKIT sign-in failed. Check the account and region in admin settings.")
-            raise IncompleteRefresh("PETKIT returned an incomplete update. Controls are unavailable.")
+                raise AuthenticationError("PetKit sign-in failed. Check the account and region in admin settings.")
+            raise IncompleteRefresh("PetKit returned an incomplete update. Controls are unavailable.")
         return True
 
     async def _execute_stats_tasks(self):
@@ -155,9 +204,9 @@ class Bridge:
     async def _connect(self, current):
         email, password, region = current
         if not email or not password:
-            raise AuthenticationError("Set the PETKIT account in hub admin settings.")
+            raise AuthenticationError("Set the PetKit account in hub admin settings.")
         if not re.fullmatch(r"[A-Z]{2}", region):
-            raise AuthenticationError("Use a two-letter PETKIT account country code in admin settings.")
+            raise AuthenticationError("Use a two-letter PetKit account country code in admin settings.")
         if current != self._credentials:
             if self._session is not None:
                 await self._session.close()
@@ -167,12 +216,12 @@ class Bridge:
             self._login_after = 0
         if self._client is None:
             if time.monotonic() < self._login_after:
-                raise AuthenticationError("PETKIT sign-in is cooling down. Check account settings and wait a minute.")
+                raise AuthenticationError("PetKit sign-in is cooling down. Check account settings and wait a minute.")
             self._login_after = time.monotonic() + 60
             if self._session is not None:
                 await self._session.close()
             self._session = aiohttp.ClientSession(trust_env=True)
-            client = StrictClient(email, password, region=region, timezone=settings.TIME_ZONE,
+            client = StrictClient(email, password, region=region, timezone=config.hub_zone_name(),
                                   session=self._session)
             original = client.req
             client.req = SingleAttemptRequest(
@@ -180,6 +229,7 @@ class Bridge:
                 on_session_expired=original.on_session_expired,
             )
             client.req.raw_plans = {}
+            client.req.feed_responses = {}
             await client.login()
             self._client = client
         return self._client
@@ -196,11 +246,11 @@ class Bridge:
                 PetkitSessionExpiredError) as exc:
             self._client = None
             self._login_after = time.monotonic() + 60
-            log.warning("PETKIT authentication failed (%s)", type(exc).__name__)
-            raise AuthenticationError("PETKIT sign-in failed. Check the account and region in admin settings.") from None
+            log.warning("PetKit authentication failed (%s)", type(exc).__name__)
+            raise AuthenticationError("PetKit sign-in failed. Check the account and region in admin settings.") from None
         except (PypetkitError, aiohttp.ClientError, TimeoutError, ValidationError) as exc:
-            log.warning("PETKIT request failed (%s)", type(exc).__name__)
-            raise CloudError("PETKIT could not confirm the request. It will not be retried automatically.") from None
+            log.warning("PetKit request failed (%s)", type(exc).__name__)
+            raise CloudError("PetKit could not confirm the request. It will not be retried automatically.") from None
 
 
 bridge = Bridge()
@@ -216,19 +266,24 @@ async def read(client):
         if not isinstance(feeder, Feeder):
             continue
         if feeder.state is None or feeder.feed_plan is None or feeder.device_records is None:
-            raise IncompleteRefresh("PETKIT returned an incomplete feeder update. Controls are unavailable.")
+            raise IncompleteRefresh("PetKit returned an incomplete feeder update. Controls are unavailable.")
         plan = copy.deepcopy(client.req.raw_plans.get(str(feeder.id)))
         result.append({"public": domain.describe(feeder, plan), "plan": plan})
     return result
 
 
 async def feed(client, device_id, amount):
+    """One manual feed; the record id PetKit returned for it, or None. Never retried."""
+    client.req.feed_responses.pop(str(device_id), None)
     accepted = await client.send_api_request(int(device_id), FeederCommand.MANUAL_FEED, {"amount": amount})
+    response = client.req.feed_responses.pop(str(device_id), None)
+    log.info("PetKit manual feed answered %s", shape(response))
     if accepted is not True:
-        raise CloudError("PETKIT did not acknowledge the feed command. Do not retry without checking the feeder.")
+        raise CloudError("PetKit did not acknowledge the feed command. Do not retry without checking the feeder.")
+    return record_id(response)
 
 
 async def save_plan(client, device_id, days):
     accepted = await client.send_api_request(int(device_id), FeederCommand.SAVE_FEED, days)
     if accepted is not True:
-        raise CloudError("PETKIT did not acknowledge the schedule change. Reload before trying again.")
+        raise CloudError("PetKit did not acknowledge the schedule change. Reload before trying again.")

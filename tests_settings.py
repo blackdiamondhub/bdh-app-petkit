@@ -1,11 +1,18 @@
+import os
+import tempfile
 from pathlib import Path
 
 import bdh_sdk
 
+# The connector reads these, as the runtime sets them in the container. The cooldown store
+# goes to a throwaway directory, never /data.
+os.environ.setdefault("BDH_TIME_ZONE", "America/Los_Angeles")
+os.environ["BDH_DATA_DIR"] = tempfile.mkdtemp(prefix="petkit-tests-")
+
 SECRET_KEY = "local-tests-only"
 DEBUG = False
 ALLOWED_HOSTS = ["testserver", "localhost"]
-ROOT_URLCONF = "petkit.urls"
+ROOT_URLCONF = "petkit.ui.urls"
 INSTALLED_APPS = ["django.contrib.staticfiles", "petkit"]
 DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}}
 MIDDLEWARE = ["django.contrib.sessions.middleware.SessionMiddleware", "django.middleware.csrf.CsrfViewMiddleware"]

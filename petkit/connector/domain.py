@@ -1,4 +1,4 @@
-"""Model-specific interpretation. Raw PETKIT amounts are not measured grams."""
+"""Model-specific interpretation. Raw PetKit amounts are not measured grams."""
 
 import copy
 import hashlib
@@ -8,10 +8,10 @@ from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from django.conf import settings
+from . import config
 
 SUPPORTED_MODELS = frozenset({"d4"})
-# PETKIT's published portion size per model (Fresh Element Solo: 1 portion = 1/10 cup).
+# PetKit's published portion size per model (Fresh Element Solo: 1 portion = 1/10 cup).
 # Models without a published figure show portions only.
 CUP_PER_PORTION = {"d4": Decimal("0.1"), "d4h": Decimal("0.1")}
 FEED_CHOICES = range(1, 6)
@@ -37,7 +37,7 @@ def amount_label(raw, model):
     count = portions(raw, model)
     if count is not None:
         return f"{count} portion{'s' if count != 1 else ''}"
-    return "Amount unavailable" if raw is None else f"{raw} PETKIT units"
+    return "Amount unavailable" if raw is None else f"{raw} PetKit units"
 
 
 def cups_label(count, model):
@@ -67,7 +67,7 @@ def zone_from(info):
         minutes = info.get("offset_minutes")
         if type(minutes) is int and -14 * 60 <= minutes <= 14 * 60:
             return timezone(timedelta(minutes=minutes))
-    return ZoneInfo(settings.TIME_ZONE)
+    return ZoneInfo(config.hub_zone_name())
 
 
 def zone_label(zone, now=None):
@@ -104,7 +104,7 @@ def feeder_zone(feeder):
     if type(offset) in (int, float) and -14 <= offset <= 14:
         zone = timezone(timedelta(hours=offset))
         return zone, str(zone), True
-    return ZoneInfo(settings.TIME_ZONE), f"{settings.TIME_ZONE} (hub fallback)", False
+    return ZoneInfo(config.hub_zone_name()), f"{config.hub_zone_name()} (hub fallback)", False
 
 
 def revision(days):
@@ -168,7 +168,7 @@ def clock_time(seconds):
 
 
 def twelve_hour():
-    """The hub clock is 12-hour at every site, so PETKIT times match it ("5:22 PM").
+    """The hub clock is 12-hour at every site, so PetKit times match it ("5:22 PM").
 
     Not tied to units: Canada is metric but reads a 12-hour clock. A hub-wide clock
     setting, when there is one, plugs in here."""
@@ -206,11 +206,11 @@ def when_text(date, hhmm, feeder_zone, hub_zone, now, twelve):
 
 
 def display_name(name, model):
-    """The feeder's own name in normal case. PETKIT's default name is the model in capitals."""
+    """The feeder's own name in normal case. PetKit's default name is the model in capitals."""
     text = " ".join(str(name or "").split())[:80]
     model = str(model or "")
     if not text:
-        return model or "PETKIT feeder"
+        return model or "PetKit feeder"
     if text.lower() == model.lower():
         return model
     if text.isupper():
@@ -275,7 +275,7 @@ def validate_change(change):
 def apply_change(days, change):
     validate_change(change)
     if not editable_plan(days):
-        raise InvalidPlan("This cloud plan cannot be edited safely here. Use the PETKIT app.")
+        raise InvalidPlan("This cloud plan cannot be edited safely here. Use the PetKit app.")
     updated = copy.deepcopy(days)
     day = next(day for day in updated if day["repeats"] == change["day"])
     operation = change["operation"]
@@ -332,11 +332,37 @@ def history_rows(feeder):
                 "time": clock_time(seconds) if type(seconds) is int and 0 <= seconds < 86400 else "Unknown time",
                 "name": str(item.name or "Feeding")[:80],
                 "amount": amount_label(item.amount, model),
+                "portions": portions(item.amount, model),
                 "cups": cups_label(portions(item.amount, model), model),
                 "outcome": outcome,
-                "source": {1: "Schedule", 3: "Remote", 4: "Feeder button"}.get(item.src, "PETKIT"),
+                "source": {1: "Schedule", 3: "Remote", 4: "Feeder button"}.get(item.src, "PetKit"),
+                # What ties a record to the hub command that asked for it (connector/write.py).
+                "record_id": str(item.id)[:64] if item.id not in (None, "") else None,
+                "completed_at": item.completed_at if type(item.completed_at) is int and item.completed_at > 0
+                else None,
             })
     return sorted(rows, key=lambda row: (row["date"], row["time"]), reverse=True)[:100]
+
+
+def fed_at(row, zone):
+    """A history row's feeder wall-clock time as a Unix time, or None when it has no usable time."""
+    try:
+        day = datetime.strptime(row.get("date") or "", "%Y%m%d").date()
+        clock = time.fromisoformat(row.get("time") or "")
+    except (TypeError, ValueError):
+        return None
+    return datetime.combine(day, clock, tzinfo=zone).timestamp()
+
+
+def last_fed(device):
+    """``(unix_time, portions)`` of the newest dispensed feed in a status snapshot; ``(None, None)``."""
+    zone = zone_from(device.get("zone"))
+    for row in device.get("history") or []:  # newest first
+        if row.get("outcome") == DISPENSED:
+            at = fed_at(row, zone)
+            if at is not None:
+                return at, row.get("portions")
+    return None, None
 
 
 def meals_today(rows, history, now):
@@ -369,7 +395,8 @@ def describe(feeder, raw_plan):
     can_feed = supported and online is True and feeding is False and safe
     history = history_rows(feeder)
     return live({
-        "id": str(feeder.id), "name": feeder.name or "PETKIT feeder",
+        "id": str(feeder.id), "name": feeder.name or "PetKit feeder",
+        "sn": str(getattr(feeder, "sn", "") or "")[:64], "firmware": str(getattr(feeder, "firmware", "") or "")[:32],
         "model": feeder.device_nfo.modele_name or MODEL_NAMES.get(model) or model.upper(), "model_code": model,
         "online": online, "feeding": feeding, "food_low": food_low,
         "desiccant_days": state.desiccant_left_days if state else None,
