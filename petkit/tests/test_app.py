@@ -301,11 +301,11 @@ class CloudTests(SimpleTestCase):
             client.petkit_entities = {123: feeder()}
             client.get_session_id = AsyncMock(return_value={})
             client.req = SimpleNamespace(request=AsyncMock(return_value={}), feed_responses={})
-            await cloud.feed(client, "123", 20)
+            await cloud.feed(client, "123", 20, cloud.SendGate(AsyncMock()))
             client.req.request.assert_awaited_once()
             self.assertEqual(client.req.request.call_args.kwargs["data"]["amount"], 20)
             client.req.request.reset_mock()
-            await cloud.save_plan(client, "123", plan())
+            await cloud.save_plan(client, "123", plan(), cloud.SendGate(AsyncMock()))
             client.req.request.assert_awaited_once()
             sent = json.loads(client.req.request.call_args.kwargs["data"]["feedDailyList"])
             self.assertEqual(sent[0]["items"][0]["amount"], 20)

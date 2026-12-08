@@ -7,14 +7,17 @@ event-loop thread carries each call, as in the container.
 """
 
 import ast
+import asyncio
 import tempfile
 import threading
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 from zoneinfo import ZoneInfo
 
+import aiohttp
+from aiohttp import web
 from bdh_sdk import appliances as ap
 from bdh_sdk.runtime import commands
 from bdh_sdk.testing import (
@@ -24,7 +27,13 @@ from bdh_sdk.testing import (
     assert_plugin_importable,
 )
 from django.test import SimpleTestCase
-from pypetkitapi.containers import Device
+from pypetkitapi.command import (
+    FeederCommand,
+    get_endpoint_manual_feed,
+    get_endpoint_save_feed,
+)
+from pypetkitapi.const import DEVICES_FEEDER, PetkitEndpoint
+from pypetkitapi.containers import Device, SessionInfo
 from pypetkitapi.feeder_container import Feeder, FeederRecord, FeedPlan
 
 from petkit.connector import (
@@ -41,6 +50,7 @@ from petkit.connector.errors import AppError
 from petkit.plugin import spec
 
 PACKAGE = Path(__file__).resolve().parents[1]
+REAL_FEED, REAL_SAVE_PLAN = cloud.feed, cloud.save_plan
 CREDENTIALS = ("fixture@example.invalid", "private-account-password", "US")
 ZONE = ZoneInfo("America/Los_Angeles")
 
@@ -77,10 +87,14 @@ class FakeCloud:
         self.saves = []
 
     def entries(self):
+        raw = {"feedDailyList": [dict(d) for d in self.days], "userId": "private-user-id"}
+        return [{"public": domain.describe(self.feeder(), raw), "plan": raw}]
+
+    def feeder(self):
         blocks = {}
         for day, item in self.records:
             blocks.setdefault(day, []).append(item)
-        device = Feeder(
+        return Feeder(
             id=self.device_id, name="Kitchen feeder", firmware="1", hardware=1, sn=self.sn,
             secret="private-device-secret", locale="America/Los_Angeles",
             state={"pim": 1, "overall": 0, "food": 1, "feeding": 0, "desiccantLeftDays": 24, **self.state},
@@ -89,14 +103,13 @@ class FakeCloud:
             feed_plan=FeedPlan(feedDailyList=self.days),
             device_records=FeederRecord(feed=[{"day": int(d), "items": items} for d, items in blocks.items()]),
         )
-        raw = {"feedDailyList": [dict(d) for d in self.days], "userId": "private-user-id"}
-        return [{"public": domain.describe(device, raw), "plan": raw}]
 
     async def read(self, client):
         self.vendor.read("devices")
         return self.entries()
 
-    async def feed(self, client, device_id, amount):
+    async def feed(self, client, device_id, amount, send):
+        await send.open()  # the real gate's check; the transport tests below run the real request too
         self.vendor.write("feed", amount)
         self.feeds.append((device_id, amount))
         if self.fail_feed is not None:
@@ -106,7 +119,8 @@ class FakeCloud:
             self.records.append(record(rid, 30000 + 60 * len(self.feeds), amount))
         return self.feed_answer
 
-    async def save_plan(self, client, device_id, days):
+    async def save_plan(self, client, device_id, days, send):
+        await send.open()
         self.vendor.write("plan", days)
         self.saves.append(days)
         self.days = days
@@ -453,6 +467,221 @@ class FeedTests(ConnectorCase):
         self.assertEqual(sum(1 for w in won if w is not None), 1)
 
 
+class LoopbackPetKit:
+    """PetKit's API on 127.0.0.1, on its own loop: records every request; answers writes as told."""
+
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self.loop.run_forever, name="loopback-petkit", daemon=True).start()
+        self.hits = []
+        self.delay = 0.0
+        self.redirect = None  # 307 or 308: answer every write with that redirect
+        self.url = self._run(self._start())
+
+    def _run(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(10)
+
+    async def _start(self):
+        app = web.Application()
+        app.router.add_route("*", "/{tail:.*}", self._handle)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        return f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/latest/"
+
+    async def _handle(self, request):
+        self.hits.append((request.method, request.path))
+        if request.path.endswith("/moved"):
+            return web.json_response({"result": "moved"})
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.redirect:
+            return web.Response(status=self.redirect, headers={"Location": "/latest/moved"})
+        return web.json_response({"result": "f1"})
+
+    def posts(self):
+        return [path for method, path in self.hits if method == "POST"]
+
+    def close(self):
+        self._run(self.runner.cleanup())
+        self.loop.call_soon_threadsafe(self.loop.stop)
+
+
+def _live_session():
+    now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f%z")
+    return SessionInfo(id="loopback-session", userId="u", expiresIn=86400, createdAt=now)
+
+
+class TransportTests(ConnectorCase):
+    """Feed and schedule through the real ``cloud.feed``/``save_plan``, the real client and
+    ``SingleAttemptRequest`` with its send gate, and aiohttp, to a loopback PetKit."""
+
+    FEED_PATH = "/latest/d4/" + PetkitEndpoint.MANUAL_FEED_NEW
+    PLAN_PATH = "/latest/d4/" + PetkitEndpoint.SAVE_FEED
+
+    def setUp(self):
+        super().setUp()
+        self.connect()
+        for name, real in (("feed", REAL_FEED), ("save_plan", REAL_SAVE_PLAN)):
+            patcher = mock.patch.object(cloud, name, real)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.server = LoopbackPetKit()
+        self.addCleanup(self.server.close)
+        self.release = threading.Event()
+        self.addCleanup(self.release.set)
+
+        async def make():
+            client = cloud.make_client(CREDENTIALS, aiohttp.ClientSession(), "America/Los_Angeles")
+            client.req.base_url = self.server.url
+            client._session = _live_session()
+            client.petkit_entities = {123: self.cloud.feeder()}
+            return client
+
+        self.client = self.on_bridge(make())
+        self.addCleanup(lambda: self.on_bridge(self.client.req.session.close()))
+        cloud.bridge._connect = mock.AsyncMock(return_value=self.client)
+
+    def on_bridge(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, cloud.bridge._loop).result(10)
+
+    def send(self, control):
+        if control == "feed":
+            return self.feed(2)
+        return self.hub.confirm(self.key, "petkit_schedule_edit", {
+            "change": {"operation": "pause", "day": 1, "paused": True}, "revision": domain.revision(plan())})
+
+    def path(self, control):
+        return self.FEED_PATH if control == "feed" else self.PLAN_PATH
+
+    def relogin(self, during):
+        """The session has expired: the real ``validate_session`` signs in again, slowly, inside the write."""
+        calls = []
+
+        async def login(valid_code=None):
+            calls.append(1)
+            await asyncio.sleep(0.05)
+            during()
+            self.client._session = _live_session()
+
+        self.client._session = None
+        patcher = mock.patch.object(self.client, "login", login)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def assert_uncertain(self, res):
+        self.assertNotIn(self.state(res)[0], ("refused", "dispatched", "observed"))
+
+    def test_a_feed_and_a_schedule_save_each_post_once(self):
+        # Positive control for everything below: the real path reaches the loopback PetKit.
+        res = self.feed(2)
+        self.assertEqual(self.state(res), ("dispatched", None))
+        self.assertEqual(self.server.posts(), [self.FEED_PATH])
+        self.assertGreater(self.gate.left("123"), 0)
+        res = self.send("schedule")
+        self.assertEqual(self.state(res)[0], "dispatched")
+        self.assertEqual(self.server.posts(), [self.FEED_PATH, self.PLAN_PATH])
+
+    def test_a_relogin_inside_the_write_still_posts_once_when_nothing_changed(self):
+        # Negative control: the slow relogin alone doesn't stop the write; only a failed check does.
+        calls = self.relogin(lambda: None)
+        res = self.feed(2)
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.state(res), ("dispatched", None))
+        self.assertEqual(self.server.posts(), [self.FEED_PATH])
+
+    def test_a_relogin_that_crosses_send_by_or_the_account_change_sends_nothing(self):
+        late = mock.patch.object(ap, "_clock", lambda: 4e12)
+        other = mock.patch.object(cloud, "credentials", lambda: ("other@example.invalid", "pw", "US"))
+        for control in ("feed", "schedule"):
+            for cause, patcher in (("send_by passes", late), ("the account changes", other)):
+                with self.subTest(control=control, cause=cause):
+                    calls = self.relogin(patcher.start)
+                    try:
+                        res = self.send(control)
+                    finally:
+                        patcher.stop()
+                    self.assertEqual(calls, [1])  # the relogin ran, inside the write's window
+                    self.assertEqual(self.server.posts(), [])
+                    self.assert_uncertain(res)
+                    self.assertEqual(self.gate.left("123"), 0)
+                    self.assertEqual(self.hub.writes_permitted(res["command_id"]), 1)
+                    self.hub.advance(130)
+
+    def test_an_outer_timeout_during_the_account_read_gives_the_cooldown_back(self):
+        calls = []
+
+        def credentials():
+            calls.append(1)
+            if len(calls) > 1:  # the send gate's read, after the permit
+                self.release.wait(5)
+            return CREDENTIALS
+
+        with mock.patch.object(cloud, "credentials", credentials), \
+                mock.patch.object(cloud.bridge, "timeout", 0.5):
+            res = self.feed(2)
+        self.release.set()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.server.posts(), [])
+        self.assert_uncertain(res)
+        self.assertEqual(self.hub.writes_permitted(res["command_id"]), 1)
+        self.assertEqual(self.gate.left("123"), 0)
+
+    def test_an_outer_timeout_after_the_post_started_keeps_the_cooldown(self):
+        self.server.delay = 2.0
+        self.harness.strict = False  # the runtime logs the exception and answers uncertain
+        with mock.patch.object(cloud.bridge, "timeout", 0.5):
+            res = self.feed(2)
+        self.assertEqual(self.server.posts(), [self.FEED_PATH])
+        self.assert_uncertain(res)
+        self.assertGreater(self.gate.left("123"), 0)
+
+    def test_a_redirected_write_is_posted_once_and_ends_uncertain(self):
+        self.harness.strict = False
+        for status in (307, 308):
+            for control in ("feed", "schedule"):
+                with self.subTest(status=status, control=control):
+                    self.server.hits.clear()
+                    self.server.redirect = status
+                    res = self.send(control)
+                    self.assertEqual(self.server.posts(), [self.path(control)])
+                    self.assert_uncertain(res)
+                    if control == "feed":
+                        self.assertGreater(self.gate.left("123"), 0)
+                    self.clock[0] += 200
+                    self.hub.advance(130)
+
+    def test_the_loopback_would_see_a_followed_redirect(self):
+        # Negative control: aiohttp's default follows a 307 and POSTs again, which the test would catch.
+        self.server.redirect = 307
+
+        async def post():
+            async with aiohttp.ClientSession() as session, session.post(self.server.url + "d4/x", data={"a": 1}):
+                pass
+
+        self.on_bridge(post())
+        self.assertEqual(self.server.posts(), ["/latest/d4/x", "/latest/moved"])
+
+    def test_a_write_outside_a_send_gate_never_leaves(self):
+        with self.assertRaises(cloud.NotSent):
+            self.on_bridge(self.client.send_api_request(123, FeederCommand.MANUAL_FEED, {"amount": 10}))
+        self.assertEqual(self.server.posts(), [])
+
+    def test_every_feeder_write_endpoint_is_gated_and_session_set_up_is_not(self):
+        for model in DEVICES_FEEDER:
+            device = SimpleNamespace(device_nfo=SimpleNamespace(device_type=model))
+            for endpoint in (get_endpoint_manual_feed(device), get_endpoint_save_feed(device)):
+                with self.subTest(model=model, endpoint=endpoint):
+                    self.assertTrue(cloud.is_write(f"{model}/{endpoint}", None))
+        armed = object()
+        for endpoint in cloud.SESSION_ENDPOINTS:
+            self.assertFalse(cloud.is_write(endpoint, armed))
+        self.assertTrue(cloud.is_write("d4/anything", armed))
+        self.assertFalse(cloud.is_write("d4/feed", None))
+
+
 class GateTests(SimpleTestCase):
     def setUp(self):
         self.clock = [0.0]
@@ -551,6 +780,26 @@ class SourceGuardTests(SimpleTestCase):
         probe = Path(tempfile.mkdtemp()) / "probe.py"
         probe.write_text("from petkit.connector import cloud\ncloud.feed(None, '1', 10)\n", encoding="utf-8")
         self.assertEqual(list(self.calls(probe)), ["feed"])
+
+    def test_requests_leave_only_through_the_gated_transport(self):
+        # Every request goes out from SingleAttemptRequest._request_with_retry, where the send
+        # gate sits; nothing else in the connector calls an aiohttp session or follows redirects.
+        tree = ast.parse((PACKAGE / "connector" / "cloud.py").read_text(encoding="utf-8"))
+        owners = []
+        for fn in ast.walk(tree):
+            if isinstance(fn, ast.AsyncFunctionDef | ast.FunctionDef):
+                for node in ast.walk(fn):
+                    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                            and node.func.attr in {"request", "post", "get", "put"}
+                            and isinstance(node.func.value, ast.Attribute)
+                            and node.func.value.attr in {"session", "_session"}):
+                        owners.append(fn.name)
+        self.assertEqual(owners, ["_request_with_retry"])
+        for path in (PACKAGE / "connector").glob("*.py"):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("allow_redirects=True", text)
+            if path.name != "cloud.py":
+                self.assertNotIn("ClientSession", text)
 
     def test_execute_is_the_spec_connector_and_the_ui_has_no_feed_path(self):
         self.assertEqual(spec.connector, "petkit.connector.write")

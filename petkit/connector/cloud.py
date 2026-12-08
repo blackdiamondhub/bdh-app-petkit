@@ -1,6 +1,7 @@
 """One serialized asyncio client; never replay a physical command."""
 
 import asyncio
+import contextvars
 import copy
 import hashlib
 import logging
@@ -14,7 +15,7 @@ import aiohttp
 from pydantic import ValidationError
 from pypetkitapi.client import PetKitClient, PrepReq
 from pypetkitapi.command import FeederCommand
-from pypetkitapi.const import DEVICES_FEEDER
+from pypetkitapi.const import DEVICES_FEEDER, REQUEST_TIMEOUT, PetkitEndpoint
 from pypetkitapi.exceptions import (
     PetkitAuthenticationError,
     PetkitAuthenticationUnregisteredEmailError,
@@ -22,7 +23,6 @@ from pypetkitapi.exceptions import (
     PypetkitError,
 )
 from pypetkitapi.feeder_container import Feeder, FeederRecord, FeedPlan
-from tenacity import stop_after_attempt
 
 from . import config, domain
 
@@ -43,6 +43,57 @@ class AuthenticationError(CloudError):
 
 class IncompleteRefresh(CloudError):
     pass
+
+
+class NotSent(Exception):
+    """A check at the moment of a physical write failed: none of it went out."""
+
+
+class SentUncertain(CloudError):
+    """The write went out once; PetKit's answer doesn't say whether it took."""
+
+
+# The physical writes this connector makes: one manual feed, one feeding-plan save.
+WRITE_ENDPOINTS = frozenset({
+    PetkitEndpoint.MANUAL_FEED_OLD, PetkitEndpoint.MANUAL_FEED_NEW,
+    PetkitEndpoint.SAVE_FEED_OLD, PetkitEndpoint.SAVE_FEED,
+})
+# Session set-up. A relogin can run inside a write's window; it is never the write itself.
+SESSION_ENDPOINTS = frozenset({
+    PetkitEndpoint.REGION_SERVERS, PetkitEndpoint.LOGIN, PetkitEndpoint.REFRESH_SESSION,
+})
+
+_send = contextvars.ContextVar("petkit_send_gate", default=None)
+
+
+class SendGate:
+    """One operation's single physical write, gated at the transport.
+
+    ``open()`` runs in the request wrapper at the moment the POST is issued,
+    after any session refresh or relogin. It awaits ``check``, which raises
+    :class:`NotSent` to stop the write, then sets ``post_started``; only after
+    that can any bytes go out. ``post_started`` decides the cooldown: it is
+    given back if and only if this is still False, however the operation ended.
+    """
+
+    def __init__(self, check):
+        self._check = check
+        self.post_started = False
+
+    async def open(self):
+        if self.post_started:
+            raise NotSent("this operation already made its one write")
+        await self._check()
+        self.post_started = True
+
+
+def is_write(url, armed):
+    """Whether a request to ``url`` is a physical write: a write endpoint, or anything
+    other than session set-up while a send gate is armed."""
+    path = str(url).split("?", 1)[0].strip("/")
+    if path.rsplit("/", 1)[-1] in WRITE_ENDPOINTS:
+        return True
+    return armed is not None and not any(path == e or path.endswith("/" + e) for e in SESSION_ENDPOINTS)
 
 
 def credentials():
@@ -106,9 +157,32 @@ class SingleAttemptRequest(PrepReq):
         # The manual-feed endpoint's own answer, which pypetkitapi throws away (it returns True).
         self.feed_responses = {}
 
-    async def _request_with_retry(self, *args, **kwargs):
-        once = PrepReq._request_with_retry.retry_with(stop=stop_after_attempt(1), reraise=True)
-        return await once(self, *args, **kwargs)
+    async def _request_with_retry(self, method, url, full_url=False, params=None, data=None, headers=None):
+        """The one place a request leaves: one attempt, never retried.
+
+        A physical write first passes its operation's send gate, here, after
+        any session refresh or relogin the call needed. Redirects are not
+        followed for it (aiohttp would POST it again on a 307/308); a 3xx is
+        an uncertain answer to a write that went out once.
+        """
+        if not self.base_headers:
+            self.base_headers = await self._generate_header()
+        target = url if full_url else "/".join(s.strip("/") for s in [self.base_url, url])
+        send = _send.get()
+        write = is_write(url, send)
+        options = {}
+        if write:
+            if send is None:
+                raise NotSent("a PetKit write outside its operation's send gate")
+            await send.open()
+            options["allow_redirects"] = False
+        async with self.session.request(
+            method, target, params=params, data=data, headers={**self.base_headers, **(headers or {})},
+            timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT), **options,
+        ) as resp:
+            if write and 300 <= resp.status < 400:
+                raise SentUncertain("PetKit redirected the write. It went out once and won't be repeated.")
+            return await self._handle_response(resp, target)
 
     async def request(self, *args, **kwargs):
         result = await super().request(*args, **kwargs)
@@ -178,7 +252,21 @@ class StrictClient(PetKitClient):
         return None
 
 
+def make_client(current, session, zone):
+    """A PetKit client whose every request goes through :class:`SingleAttemptRequest`."""
+    email, password, region = current
+    client = StrictClient(email, password, region=region, timezone=zone, session=session)
+    original = client.req
+    client.req = SingleAttemptRequest(
+        base_url=original.base_url, timezone=original.timezone, session=session,
+        on_session_expired=original.on_session_expired,
+    )
+    return client
+
+
 class Bridge:
+    timeout = 80  # seconds for one operation, login included; then it is cancelled
+
     def __init__(self):
         self._start_lock = threading.Lock()
         self._loop = None
@@ -194,8 +282,13 @@ class Bridge:
                 self._loop = asyncio.new_event_loop()
                 threading.Thread(target=self._loop.run_forever, name="petkit-cloud", daemon=True).start()
         future = asyncio.run_coroutine_threadsafe(self._run(operation, *args), self._loop)
-        # _run has a bounded timeout. Do not cancel/replay a request if the caller disconnects.
-        return future.result(timeout=100)
+        # _run has a bounded timeout, so this wait only ends early if the loop is stuck. Then the
+        # operation is cancelled (never replayed), and the caller can't know whether it wrote.
+        try:
+            return future.result(timeout=self.timeout + 20)
+        except TimeoutError:
+            future.cancel()
+            raise
 
     def signed_in(self, current):
         """Whether the last login with these credentials succeeded and is still in use."""
@@ -221,15 +314,7 @@ class Bridge:
             if self._session is not None:
                 await self._session.close()
             self._session = aiohttp.ClientSession(trust_env=True)
-            client = StrictClient(email, password, region=region, timezone=config.hub_zone_name(),
-                                  session=self._session)
-            original = client.req
-            client.req = SingleAttemptRequest(
-                base_url=original.base_url, timezone=original.timezone, session=self._session,
-                on_session_expired=original.on_session_expired,
-            )
-            client.req.raw_plans = {}
-            client.req.feed_responses = {}
+            client = make_client(current, self._session, config.hub_zone_name())
             await client.login()
             self._client = client
         return self._client
@@ -238,7 +323,7 @@ class Bridge:
         if self._mutex is None:
             self._mutex = asyncio.Lock()
         try:
-            async with asyncio.timeout(80):
+            async with asyncio.timeout(self.timeout):
                 async with self._mutex:
                     client = await self._connect(current)
                     return await operation(client, *args)
@@ -272,10 +357,19 @@ async def read(client):
     return result
 
 
-async def feed(client, device_id, amount):
-    """One manual feed; the record id PetKit returned for it, or None. Never retried."""
+async def _gated(send, call):
+    token = _send.set(send)
+    try:
+        return await call
+    finally:
+        _send.reset(token)
+
+
+async def feed(client, device_id, amount, send):
+    """One manual feed through ``send`` (a :class:`SendGate`); the record id PetKit returned, or None."""
     client.req.feed_responses.pop(str(device_id), None)
-    accepted = await client.send_api_request(int(device_id), FeederCommand.MANUAL_FEED, {"amount": amount})
+    accepted = await _gated(send, client.send_api_request(
+        int(device_id), FeederCommand.MANUAL_FEED, {"amount": amount}))
     response = client.req.feed_responses.pop(str(device_id), None)
     log.info("PetKit manual feed answered %s", shape(response))
     if accepted is not True:
@@ -283,7 +377,8 @@ async def feed(client, device_id, amount):
     return record_id(response)
 
 
-async def save_plan(client, device_id, days):
-    accepted = await client.send_api_request(int(device_id), FeederCommand.SAVE_FEED, days)
+async def save_plan(client, device_id, days, send):
+    """One feeding-plan save through ``send`` (a :class:`SendGate`)."""
+    accepted = await _gated(send, client.send_api_request(int(device_id), FeederCommand.SAVE_FEED, days))
     if accepted is not True:
         raise CloudError("PetKit did not acknowledge the schedule change. Reload before trying again.")
