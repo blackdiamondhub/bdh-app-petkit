@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0b1 (unreleased)
+
+PetKit becomes a hub connector on bdh-sdk 0.66.0b3 (the appliance model, M5).
+
+- Feeders are proposed to the hub and an admin connects each one under Settings → Connectors; readings show before that, feeding doesn't (fail closed, upgrades included).
+- Feeding and schedule saves go through the hub's hold-to-confirm sheet and its limits, then `connector.execute`; the app's own confirm page and drafts are gone (migration 0003 cancels open drafts).
+- One vendor-write module, a restart-safe per-feeder cooldown, identity pinned to account, device and serial, and "Fed" only on a matching PETKIT record.
+- Guest feeding moves to hub guest sharing. Voice is read-only in this beta.
+- Every feed and schedule save passes one send gate in the transport, at the moment the POST goes out (after any sign-in refresh): the account and the command's send-by time are checked there, redirects aren't followed, and the cooldown is given back only if the POST never started.
+
 ## 0.2.0 (2026-12-04)
 
 Promotes 0.2.0b2 to stable, built on bdh-sdk 0.63.0 final. No app code changes since 0.2.0b2.

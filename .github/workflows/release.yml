@@ -4,7 +4,8 @@ on:
     branches: [main]
 jobs:
   release:
-    uses: blackdiamondhub/bdh-sdk/.github/workflows/app-release.yml@v0
+    # v0.66.0b3. TEMP: unpin to @v0 once a stable SDK release contains bdh-sdk #129
+    uses: blackdiamondhub/bdh-sdk/.github/workflows/app-release.yml@4aa95118ff49e10294620205e8af8bafc843f004
     permissions:
       contents: write
       id-token: write

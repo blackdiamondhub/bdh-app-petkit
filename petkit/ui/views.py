@@ -1,0 +1,261 @@
+"""PetKit's pages. Readings come from the connector (``reads``); feeding and schedule changes
+go through the hub's confirmation sheet (``bdh.confirm`` in app.js), never through this app.
+"""
+
+import logging
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from bdh_sdk import appliances as ap
+from bdh_sdk import location
+from bdh_sdk.auth import is_admin
+from django.conf import settings
+from django.http import JsonResponse
+from django.shortcuts import render
+from django.views.decorators.cache import never_cache
+from django.views.decorators.http import require_GET
+
+from ..connector import reads
+
+log = logging.getLogger(__name__)
+FEED = "feed"
+
+
+def hub_zone():
+    """The hub's IANA zone name, for clock times the page shows in hub time."""
+    try:
+        zone = location.tzinfo() if location.location() else None
+    except Exception:  # noqa: BLE001 - fall back to the runtime's zone
+        zone = None
+    return getattr(zone, "key", None) or settings.TIME_ZONE
+
+
+def is_night(now=None):
+    """The hub home page's warm night theme: 18:00 to 06:00 in the hub's time zone."""
+    try:
+        zone = ZoneInfo(hub_zone())
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = ZoneInfo(settings.TIME_ZONE)
+    hour = (now or datetime.now(zone)).astimezone(zone).hour
+    return hour >= 18 or hour < 6
+
+
+@require_GET
+@never_cache
+def index(request):
+    # The page words a result itself when the hub can't (the sheet timed out, or it stopped asking):
+    # it gets the same not-confirmed lines as the hub's answers, from here.
+    unconfirmed = {kind or "": text for kind, text in UNCONFIRMED.items()}
+    return render(request, "petkit/index.html", {"night": is_night(), "unconfirmed": unconfirmed})
+
+
+def dated(device, twelve, now=None):
+    """History rows with ``when`` ("Today 8:20 AM"), in the hub's zone and time format."""
+    feeder_zone = reads.domain.zone_from(device.get("zone"))
+    try:
+        zone = ZoneInfo(hub_zone())
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = ZoneInfo(settings.TIME_ZONE)
+    now = now or datetime.now(zone)
+    return {**device, "history": [
+        {**row, "when": reads.domain.when_text(row["date"], row["time"], feeder_zone, zone, now, twelve)}
+        for row in device.get("history") or []]}
+
+
+# -- what a command's result says -----------------------------------------------------------------
+#
+# Each command the page sends has its own words (UX copy, 0.3.0). The page names the command's kind
+# and what to call it (``context``); a kind it doesn't name gets GENERIC words. Only "feed" ever says
+# "Fed", names portions or points at the bowl. No reason codes, and never "connector": guests read these.
+# "…" only on a word that's still pending.
+
+KINDS = ("feed", "meal_save", "meal_remove", "pause", "resume")
+CONTEXT = {"name": 32, "when": 24, "amount": 24, "day": 9}
+WAITING = "Waiting for the feeder…"
+NOT_SENT = "Not sent"
+# Refusals the person can act on; every other one is "Try again."
+NOT_SENT_DETAIL = {
+    "offline": "The feeder is offline.",
+    "busy": "The feeder is busy. Try again in a moment.",
+}
+# The fallback when the time isn't known; the page puts the time in when it is.
+FEED_NOT_SENT_DETAIL = {
+    "rate_limited": "Too soon after the last feed. Try again in a moment.",
+    "cap_reached": "Feeding limit reached. Try again later.",
+}
+NOT_ALLOWED = ("not_granted", "guest_not_allowed", "not_shared", "needs_ticket", "bad_ticket", "needs_screen",
+               "control_not_approved", "writes_disabled")
+NOT_ALLOWED_DETAIL = "Not allowed from here."
+NOT_ALLOWED_ADMIN = f"{NOT_ALLOWED_DETAIL} Check PetKit's permissions in {reads.cloud.SETTINGS}."
+NOT_DONE_DETAIL = "The feeder couldn't do it. Try again."
+REPLACED = ("neutral", "Replaced", "A newer request took its place.")
+# The state notice when the page can't be read at all.
+GUEST_UNAVAILABLE = "Feeding isn't available here right now."
+# Bold word while it's on its way ("Sending…"), once seen, and when the feeder didn't take it.
+PENDING = {"feed": "Sending…", "meal_save": "Saving…", "meal_remove": "Removing…",
+           "pause": "Pausing {day}…", "resume": "Resuming {day}…", None: "Sending…"}
+DONE = {"feed": "Fed", "meal_save": "Saved", "meal_remove": "Removed", "pause": "Paused", "resume": "Resumed",
+        None: "Done"}
+NOT_DONE = {"feed": "Not fed", "meal_save": "Not saved", "meal_remove": "Not removed", "pause": "Not paused",
+            "resume": "Not resumed", None: "Not done"}
+UNCONFIRMED = {
+    "feed": "The feeder didn't report back. Check the bowl before feeding again.",
+    "meal_save": "The schedule may not have changed. Refresh to check.",
+    "meal_remove": "The schedule may not have changed. Refresh to check.",
+    "pause": "{day} may not be paused. Refresh to check.",
+    "resume": "{day} may still be paused. Refresh to check.",
+    None: "The feeder didn't report back. Refresh to check.",
+}
+# A day the page didn't name.
+SOME_DAY = {"pause": "That day", "resume": "That day"}
+
+
+def context(query):
+    """What the page calls the command (meal name, day, time, amount), checked and capped."""
+    out = {}
+    for key, limit in CONTEXT.items():
+        value = " ".join(str(query.get(key) or "").split())[:limit]
+        if value and value.isprintable():
+            out[key] = value
+    if out.get("day") not in reads.domain.DAY_NAMES:
+        out.pop("day", None)
+    return out
+
+
+def _seen(kind, portions, ctx):
+    if kind == "feed":
+        amount = f"{portions} portion{'s' if portions != 1 else ''}" if type(portions) is int else ""
+        return " · ".join(part for part in (amount, amount and ctx.get("amount")) if part)
+    if kind == "meal_save":
+        return " · ".join(part for part in (ctx.get("name"), ctx.get("when")) if part)
+    if kind == "meal_remove":
+        return ctx.get("name", "")
+    if kind == "pause":
+        return f"No meals on {ctx['day']}." if "day" in ctx else "No meals that day."
+    if kind == "resume":
+        return f"{ctx['day']}'s meals are back on." if "day" in ctx else "That day's meals are back on."
+    return ""
+
+
+def _not_sent(kind, reason, admin):
+    if reason in NOT_SENT_DETAIL:
+        return NOT_SENT_DETAIL[reason]
+    if kind == "feed" and reason in FEED_NOT_SENT_DETAIL:
+        return FEED_NOT_SENT_DETAIL[reason]
+    if reason in NOT_ALLOWED:
+        # Only an admin can change what's allowed, so only an admin is told where.
+        return NOT_ALLOWED_ADMIN if admin else NOT_ALLOWED_DETAIL
+    return "Try again."
+
+
+def words(kind, state, reason, portions=None, ctx=None, admin=False):
+    """``{tone, words, detail}`` for a command of ``kind`` in ``state``. Tone: pending (neutral, a
+    spinner), good (green), warn (amber), bad (red) or neutral (grey)."""
+    kind = kind if kind in KINDS else None
+    ctx = ctx or {}
+    day = ctx.get("day")
+    fill = {"day": day or SOME_DAY.get(kind, "")}
+    if state == "accepted":
+        text = ("pending", PENDING[kind].format(day=day) if day else PENDING[kind].replace(" {day}", ""), "")
+    elif state == "dispatched":
+        text = ("pending", "Sent", WAITING)
+    elif state == "observed":
+        text = ("good", DONE[kind], _seen(kind, portions, ctx))
+    elif state == "timed_out":
+        text = ("warn", "Not confirmed", UNCONFIRMED[kind].format(**fill))
+    elif state == "refused":
+        text = ("bad", NOT_SENT, _not_sent(kind, reason, admin))
+    elif state == "failed" and reason == "superseded":
+        # A newer request took its place: nothing went wrong.
+        text = REPLACED
+    else:
+        text = ("bad", NOT_DONE[kind], NOT_DONE_DETAIL)
+    return dict(zip(("tone", "words", "detail"), text, strict=True))
+
+
+def result(res, kind=None, portions=None, ctx=None, admin=False):
+    """A :class:`~bdh_sdk.appliances.CommandResult` and the words the page shows for it."""
+    return {**res.to_dict(), "final": res.final, "text": words(kind, res.state, res.reason, portions, ctx, admin)}
+
+
+def _hub(key):
+    """What the hub says about feeding ``key`` now: when it may next feed, and this app's open commands."""
+    out = {"next_feed_at": None, "open": []}
+    try:
+        out["next_feed_at"] = ap.client.next_allowed(key, FEED)
+        out["open"] = [result(c) for c in ap.client.open_commands(key)]
+    except (ap.HubError, ValueError) as exc:
+        log.info("Hub feed state unavailable (%s)", getattr(exc, "code", type(exc).__name__))
+        out["error"] = True
+    return out
+
+
+@require_GET
+@never_cache
+def state(request):
+    admin = is_admin(request)
+    try:
+        reads.refresh(5)
+        current = reads.status()
+    except reads.AppError as exc:
+        # The specific reason is for an admin; a guest only learns that feeding isn't available.
+        return JsonResponse({"error": str(exc) if admin else GUEST_UNAVAILABLE}, status=503)
+    twelve = reads.domain.twelve_hour()
+    feeders = []
+    for device in current["feeders"]:
+        device = {key: value for key, value in dated(device, twelve).items()
+                  if key not in ("sn", "firmware", "zone")}
+        model = device.get("model_code")
+        device["feed"] = {**reads.feed_defaults(device["id"]),
+                          "portion_cups": reads.domain.cups_label(1, model),
+                          "choices": [{"portions": n, "cups": reads.domain.cups_label(n, model)}
+                                      for n in reads.domain.FEED_CHOICES]}
+        if device["hub"] == "connected" and device.get("key"):
+            device.update(_hub(device["key"]))
+        feeders.append(device)
+    try:
+        default = str(reads.config.setting("device_id", "") or "")
+    except reads.AppError:
+        default = ""
+    return JsonResponse({
+        "account": current["account"], "feeders": feeders, "default": default,
+        "now": time.time(), "updated_at": current["updated_at"], "stale": current["stale"],
+        "error": account_error(current, admin),
+        "is_admin": admin, "night": is_night(), "hub_zone": hub_zone(), "clock_24h": not twelve,
+    })
+
+
+GUEST_ERROR = "Feeding isn't available here right now. Scheduled meals still happen."
+# Words that are only for an admin: where to fix it, or the hub's own parts.
+ADMIN_ONLY = ("settings", "admin", "connector", "sign in", "sign-in", "account")
+
+
+def account_error(current, admin):
+    """The notice at the top. An admin is told what to fix and where; a guest that feeding isn't
+    available here, never the admin's steps."""
+    error = current["error"] or ""
+    if admin or not error:
+        return error
+    if current["account"] in ("not_configured", "signed_out") or any(w in error.lower() for w in ADMIN_ONLY):
+        return GUEST_ERROR
+    return error
+
+
+@require_GET
+@never_cache
+def command_status(request, command_id):
+    try:
+        res = ap.client.status(command_id)
+    except ValueError:
+        return JsonResponse({"error": "Unknown request."}, status=404)
+    except ap.HubError as exc:
+        if exc.code == "not_found":
+            return JsonResponse({"error": "Unknown request."}, status=404)
+        log.info("Command status unavailable (%s)", exc.code)
+        return JsonResponse({"error": "The hub couldn't say."}, status=503)
+    portions = request.GET.get("portions")
+    kind = request.GET.get("kind")
+    return JsonResponse(result(res, kind if kind in KINDS else None,
+                               int(portions) if portions in ("1", "2", "3", "4", "5") else None,
+                               context(request.GET), is_admin(request)))

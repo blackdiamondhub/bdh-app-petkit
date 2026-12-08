@@ -2,158 +2,86 @@
   "use strict";
   // Baseline: the Connect display's WebView (Chromium 134). Newer DOM/fetch APIs
   // are feature-tested so an older WebView degrades instead of throwing.
+  //
+  // This page never sends anything to the feeder. Feeding and schedule changes go to
+  // the hub's own hold-to-confirm sheet (bdh.confirm); the hub checks who may do it,
+  // sends it through the connector once, and this page follows the hub's answer.
   const $ = (id) => document.getElementById(id);
-  const csrf = () => document.querySelector("[name=csrfmiddlewaretoken]").value;
   const message = (id, text) => { $(id).textContent = text; $(id).hidden = !text; };
   const portionsText = (count) => `${count} portion${count === 1 ? "" : "s"}`;
   const clock = (seconds) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-  const RESULTS = ["ok", "maybe", "err"];
-  const hasHold = () => Boolean(window.bdh && window.bdh.hold);
   const WARN_ICON = '<svg class="pk-warn" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 21h20L12 3z" fill="currentColor"/><path d="M12 10v5M12 18v.01" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/></svg>';
+  // Within ten minutes the button counts down; past that it says when.
+  const COUNTDOWN = 600;
   function clear(element) { while (element.firstChild) element.removeChild(element.firstChild); }
-  function cancelHold(element) { if (hasHold() && window.bdh.hold.cancel) window.bdh.hold.cancel(element); }
+  // The hub's sheet is there only inside the hub (not on the app's own port).
+  const hasSheet = () => Boolean(window.bdh && window.bdh.embedded && typeof window.bdh.confirm === "function");
 
-  // A fresh id for each completed hold; the server sends at most once per id.
-  function newIntent() {
+  // One id per tap, so a repeated message can't become a second feed at the hub.
+  function newId() {
     const bytes = new Uint8Array(16);
     if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
     else for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    const hex = Array.prototype.map.call(bytes, (b) => (b + 0x100).toString(16).slice(1)).join("");
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    return Array.prototype.map.call(bytes, (b) => (b + 0x100).toString(16).slice(1)).join("");
   }
 
-  async function request(url, data) {
-    const response = await fetch(url, {
-      method: data === undefined ? "GET" : "POST", credentials: "same-origin", cache: "no-store",
-      headers: data === undefined ? {} : { "Content-Type": "application/json", "X-CSRFToken": csrf() },
-      body: data === undefined ? undefined : JSON.stringify(data),
-    });
+  async function request(url) {
+    const response = await fetch(url, { credentials: "same-origin", cache: "no-store" });
     if (!(response.headers.get("content-type") || "").includes("application/json")) {
-      throw new Error("The hub did not return a result. Check PETKIT before retrying any action.");
+      throw new Error("The hub did not return a result.");
     }
     const result = await response.json();
-    if (!response.ok) throw new Error(result.error || "Request failed. Check PETKIT before retrying.");
+    if (!response.ok) throw new Error(result.error || "Request failed.");
     return result;
-  }
-
-  const maybe = () => ({ state: "maybe", sub: "Check the bowl", toast: "PETKIT didn't confirm. Check the bowl." });
-  // One hold = one POST. "Not sent" only when this app said so ({app: "petkit", sent: false});
-  // "Sent" only for an accepted reply. Anything else (a proxy error page, a timeout, a
-  // dropped connection, an unknown reply) may have dispensed: "maybe".
-  async function send(url, payload, onFeed) {
-    const ctl = typeof AbortController === "function" ? new AbortController() : null;
-    const timer = ctl ? setTimeout(() => ctl.abort(), 20000) : 0;
-    try {
-      const response = await fetch(url, {
-        method: "POST", credentials: "same-origin", cache: "no-store", signal: ctl ? ctl.signal : undefined,
-        headers: { "Content-Type": "application/json", "X-CSRFToken": csrf() },
-        body: JSON.stringify(payload),
-      });
-      let body = null;
-      try { body = await response.json(); } catch (error) { body = null; }
-      const ours = Boolean(body && typeof body === "object" && body.app === "petkit");
-      if (!ours) return maybe();
-      if (body.feed && onFeed) onFeed(body.feed);
-      if (body.sent === false) {
-        const why = body.reason || "Feeder not ready";
-        return { state: "err", label: "Not sent", sub: why, reset: 6000, toast: `Not sent: ${why}` };
-      }
-      if (response.ok && body.sent === true && body.state === "accepted") return { state: "ok", label: "Sent" };
-      return maybe();
-    } catch (error) {
-      return maybe();
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  // Keep a hold button's idle text in step without cancelling a hold for nothing:
-  // bdh.hold.label cancels a hold in progress, so only call it on a real change.
-  function setLabel(button, label, sub) {
-    const key = `${label}\u0000${sub}`;
-    if (button.dataset.pkLabel === key) return;
-    button.dataset.pkLabel = key;
-    if (hasHold()) { window.bdh.hold.label(button, label, sub); return; }
-    button.querySelector(".lbl").textContent = label;
-    let node = button.querySelector(".sub");
-    if (sub === null) { if (node) node.remove(); return; }
-    if (!node) { node = document.createElement("span"); node.className = "sub"; button.appendChild(node); }
-    node.textContent = sub;
-  }
-
-  // Voice assistant page: the amount is fixed; one hold sends this single-use request.
-  const voice = $("voice-hold");
-  if (voice) {
-    const label = voice.querySelector(".lbl").textContent;
-    const subNode = voice.querySelector(".sub");
-    const sub = subNode ? subNode.textContent : null;
-    let cooldownEnd = Number(voice.dataset.cooldown || 0) > 0 ?
-      performance.now() + Number(voice.dataset.cooldown) * 1000 : 0;
-    let finished = false;
-    let notReady = null;
-    let statusAsOf = 0;
-    const render = () => {
-      const state = voice.dataset.hold;
-      if (state === "pending" || RESULTS.includes(state)) return;
-      const left = cooldownEnd ? Math.ceil((cooldownEnd - performance.now()) / 1000) : 0;
-      const why = !hasHold() ? "Not ready" : finished ? "Sent" : left > 0 ? `Next feed ${clock(left)}` : notReady;
-      // Feeding became unavailable under a finger: stop the hold, then show why.
-      if (state === "holding") { if (!why) return; cancelHold(voice); }
-      setLabel(voice, why || label, why ? null : sub);
-      voice.disabled = Boolean(why);
-    };
-    // The feeder, a cooldown started on another screen, or permissions can change while this shows.
-    const poll = async () => {
-      if (finished || !voice.dataset.statusUrl || document.hidden) return;
-      try {
-        const body = await request(voice.dataset.statusUrl);
-        if (body.app !== "petkit" || !body.feed || body.feed.as_of < statusAsOf) return;
-        statusAsOf = body.feed.as_of;
-        cooldownEnd = body.feed.cooldown_seconds > 0 ? performance.now() + body.feed.cooldown_seconds * 1000 : 0;
-        notReady = body.ready ? null : (body.reason || "Not ready");
-      } catch (error) {
-        // Keep the last answer; the server re-checks everything when the hold completes.
-      }
-      render();
-    };
-    // Each hold asks again at once, so it can stop well before its three seconds are up.
-    voice.addEventListener("bdh:holdstart", (event) => { if (finished) event.preventDefault(); else poll(); });
-    document.addEventListener("DOMContentLoaded", () => {
-      if (hasHold()) {
-        window.bdh.hold(voice, async () => {
-          const result = await send(voice.dataset.url, {});
-          // Only a refusal before sending leaves the request usable.
-          if (result.state !== "err") { finished = true; result.reset = 0; }
-          if (result.state === "ok") result.toast = label.replace(/^Feed/, "Fed");
-          $("voice-cancel").textContent = "Back";
-          return result;
-        });
-      }
-      render();
-      poll();
-    });
-    setInterval(render, 250);
-    setInterval(poll, 5000);
-    return;
   }
 
   const app = $("petkit-app");
   if (!app) return;
   let latest = null;
-  let feedNow = null;
-  let draft = null;
-  let originalSeconds = null;
+  let selected = null;
   let loading = false;
   let again = false;
-  let preparing = false;
-  let chosen = 1;
-  let picked = false;
-  let cooldownEnd = 0;
   let requested = 0;
   let shown = 0;
-  const hold = $("feed-hold");
+  let chosen = 1;
+  let picked = false;
+  let asking = false;
+  let noSheet = false;
+  let clockOffset = 0;
+  let originalSeconds = null;
+  // Requests made from this page, newest first:
+  // {command_id, key, kind, slot, portions, ctx, row, day, at, text, final}.
+  const mine = [];
+  // A result shows under the control that sent it, on that tab: feeding on Today, schedule
+  // changes and pauses at the top of the Schedule list.
+  const SLOTS = { today: "result", schedule: "schedule-result" };
+  const ICONS = { good: "fa-circle-check", warn: "fa-triangle-exclamation", bad: "fa-circle-xmark",
+    neutral: "fa-circle-info" };
+  // The hub's not-confirmed lines per command (views.UNCONFIRMED), for when the page words a
+  // result itself: the sheet timed out, or the page stopped asking before a final answer.
+  const UNCONFIRMED = JSON.parse(document.getElementById("pk-unconfirmed").textContent);
+  const notConfirmed = (kind, ctx = {}) => ({ tone: "warn", words: "Not confirmed",
+    detail: (UNCONFIRMED[kind] || UNCONFIRMED[""]).replace("{day}", ctx.day || "That day") });
+  // How many times a command's status is asked for before the page stops and says Not confirmed.
+  const POLL_TRIES = 120;
+  // The reason a result line already gives, per slot (offline, busy, too_soon, limit): the amber
+  // line above the button doesn't say it again while that result shows.
+  const shownCause = {};
+  // An amber or red result stays until the next action or this long.
+  const CLEAR_AFTER = 10000;
+  const clearTimers = {};
+  const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  // The first words, until the hub's own answer comes back (views.PENDING has the same).
+  const SENDING = { feed: () => "Sending…", meal_save: () => "Saving…", meal_remove: () => "Removing…",
+    pause: (ctx) => `Pausing ${ctx.day}…`, resume: (ctx) => `Resuming ${ctx.day}…` };
+  const latestIn = (slot) => mine.find((entry) => entry.slot === slot);
+  const pending = (slot) => mine.some((entry) => entry.slot === slot && !entry.final);
+  // While a request is open, what it would change keeps what the feeder last reported.
+  const held = {};
+  // A feed the hub turned away because the feeder is offline: the badge says Offline until a
+  // newer status comes in. key -> the status time it was seen against.
+  const offlineAt = {};
+  const go = $("feed-go");
   const chips = Array.from(document.querySelectorAll(".pk-chip"));
   const day = () => Number($("schedule-day").value);
   const node = (tag, text, className = "") => {
@@ -170,7 +98,6 @@
   };
   const withCups = (amount, cups) => (cups ? `${amount} · ${cups}` : amount);
   // A feeder wall-clock time ("07:30"), shown as written: it is already in the feeder's zone.
-  // 12-hour like the hub clock (the server sends clock_24h; it is false at every site today).
   const hour12 = () => !(latest && latest.clock_24h);
   const timeText = (hhmm) => {
     const [hours, minutes] = hhmm.split(":").map(Number);
@@ -183,64 +110,89 @@
     try { return date.toLocaleString([], { ...opts, timeZone: latest && latest.hub_zone }); }
     catch (error) { return date.toLocaleString([], opts); }
   };
-  const cupsFor = (count) => {
-    const choice = feedNow && feedNow.choices.find((entry) => entry.portions === count);
+  const now = () => Date.now() / 1000 + clockOffset;
+
+  function feeder() {
+    if (!latest || !latest.feeders.length) return null;
+    const find = (id) => latest.feeders.find((entry) => entry.id === id);
+    return find(selected) || find(latest.default) || latest.feeders[0];
+  }
+  // The feeder as the page shows it: while a request is open, as it was when it was sent.
+  function stable(device) {
+    for (const slot of ["schedule", "today"]) {
+      if (device && pending(slot) && held[slot] && held[slot].id === device.id) return held[slot];
+    }
+    return device;
+  }
+  const connected = (device) => Boolean(device && device.hub === "connected" && device.key);
+  const offline = (device) => Boolean(device && (device.online === false ||
+    (device.key in offlineAt && ((latest && latest.updated_at) || 0) <= offlineAt[device.key])));
+  const atText = (left) => hubTime(new Date((now() + left) * 1000), { hour: "numeric", minute: "2-digit" });
+  const cupsFor = (device, count) => {
+    const choice = device && device.feed.choices.find((entry) => entry.portions === count);
     return choice ? choice.cups : null;
   };
-
-  // Feed state comes from /state/ and from every /feed/ reply; the newest wins, so a
-  // slow reply can't undo a cooldown that a later one reported.
-  function applyFeed(feed) {
-    if (!feed || (feedNow && feed.as_of < feedNow.as_of)) return;
-    if (feedNow && feed.device_id !== feedNow.device_id) picked = false;
-    feedNow = feed;
-    cooldownEnd = feed.cooldown_seconds > 0 ? performance.now() + feed.cooldown_seconds * 1000 : 0;
-    if (!picked) chosen = feed.last_portions;
+  // Seconds until the next feed is allowed: the hub's limits, and this feeder's own cooldown.
+  function waitFor(device) {
+    let at = device.next_feed_at || 0;
+    const local = device.feed.cooldown_seconds > 0 ? latest.now + device.feed.cooldown_seconds : 0;
+    at = Math.max(at, local);
+    return at ? Math.max(0, Math.ceil(at - now())) : 0;
   }
-  function cooldownLeft() {
-    return cooldownEnd ? Math.max(0, Math.ceil((cooldownEnd - performance.now()) / 1000)) : 0;
-  }
-  // Why the button can't feed right now, as its label; null when it can.
+  // Why the feed button can't feed right now: null when it can, else {line, cause}, the amber line
+  // above the button ("" when the reason shows elsewhere, e.g. the notice at the top, or needs no words).
+  // The button itself never says why: it keeps "Feed N portions", dimmed.
   function blocked() {
-    if (!hasHold()) return "Not ready";
-    if (!latest) return loading ? "Loading" : "Not ready";
-    if (!latest.can_control) return "Admins only";
-    const left = cooldownLeft();
-    if (left > 0) return `Next feed ${clock(left)}`;
-    const device = latest.device;
-    if (device && device.online === false) return "Feeder offline";
-    if (!device || latest.stale || latest.error || !feedNow || !feedNow.scope) return "Not ready";
-    if (!device.supported) return "Not supported";
-    if (device.feeding === true) return "Feeding now";
-    if (!device.can_feed) return "Not ready";
+    if (!latest || latest.error) return { line: "" };
+    const device = feeder();
+    if (!device) return { line: "" };
+    if (!connected(device)) {
+      return { line: latest.is_admin ? "Connect this feeder in Settings → Connectors to feed from here." :
+        "Feeding isn't available here right now." };
+    }
+    if (noSheet || !hasSheet()) return { line: "Open PetKit from the home screen to feed." };
+    if (asking) return { line: "" };
+    if (offline(device)) return { line: "The feeder is offline.", cause: "offline" };
+    const left = waitFor(device);
+    if (left > COUNTDOWN) return { line: `Feeding limit reached. Try again at ${atText(left)}.`, cause: "limit" };
+    if (left > 0) return { line: `Next feed in ${clock(left)}.`, cause: "too_soon" };
+    if (latest.stale) return { line: "" };
+    if (!device.supported) return { line: "This feeder can't be fed from here." };
+    if (device.feeding === true) return { line: "The feeder is feeding now.", cause: "busy" };
+    if (!device.can_feed) return { line: "The feeder isn't ready to feed." };
     return null;
   }
   function renderFeed() {
-    let state = hold.dataset.hold || "idle";
-    const device = latest && latest.device;
-    const usable = Boolean(latest && latest.can_control && device && device.supported);
-    const why = blocked();
-    // Feeding became unavailable under a finger: stop the hold before it can complete.
-    if (state === "holding" && why) { cancelHold(hold); state = hold.dataset.hold || "idle"; }
+    const device = feeder();
+    const usable = Boolean(device && connected(device) && device.supported);
+    // While this page's feed is open, the button and chips keep what was asked for, held.
+    const busy = pending("today");
+    if (device && !picked && !busy) chosen = device.feed.last_portions;
     chips.forEach((chip) => {
       const count = Number(chip.dataset.portions);
       chip.setAttribute("aria-checked", String(count === chosen));
       chip.tabIndex = count === chosen ? 0 : -1;
-      chip.disabled = !usable || state === "pending";
-      chip.querySelector("small").textContent = cupsFor(count) || "";
+      chip.disabled = !usable || asking || busy;
+      chip.querySelector("small").textContent = cupsFor(device, count) || "";
     });
-    $("portion-cups").textContent = feedNow && feedNow.portion_cups ? `1 portion = ${feedNow.portion_cups}` : "";
-    // Never change the text under a finger or while sending.
-    if (state === "holding" || state === "pending") return;
-    setLabel(hold, why || `Feed ${portionsText(chosen)}`, why ? null : cupsFor(chosen));
-    // A result keeps its colour until it resets; disable only an idle button.
-    if (!RESULTS.includes(state)) hold.disabled = Boolean(why);
+    $("portion-cups").textContent = device && device.feed.portion_cups ? `1 portion = ${device.feed.portion_cups}` : "";
+    const why = busy ? null : blocked();
+    // Said once: not on this line while the result under the button gives the same reason.
+    const line = why && !(why.cause && why.cause === shownCause.today) ? why.line : "";
+    $("feed-why-text").textContent = line;
+    $("feed-why").hidden = !line;
+    go.querySelector(".pk-go-label").textContent = `Feed ${portionsText(chosen)}`;
+    const sub = go.querySelector(".pk-go-sub");
+    sub.textContent = cupsFor(device, chosen) || "";
+    sub.hidden = !sub.textContent;
+    go.disabled = Boolean(why) || busy || asking;
+    go.classList.toggle("pk-busy", busy);
+    go.setAttribute("aria-busy", String(busy));
   }
   function choose(count, focus) {
-    if (["holding", "pending"].includes(hold.dataset.hold)) return;
+    if (asking || pending("today")) return;
     chosen = count;
     picked = true;
-    if (RESULTS.includes(hold.dataset.hold) && hasHold()) window.bdh.hold.state(hold, "idle");
     renderFeed();
     if (focus) chips[count - 1].focus();
   }
@@ -253,85 +205,236 @@
       choose((index + keys[event.key] + chips.length) % chips.length + 1, true);
     });
   });
-  // A press while a result shows but feeding isn't possible yet: show why instead.
-  hold.addEventListener("bdh:holdstart", (event) => {
-    if (!blocked()) return;
-    event.preventDefault();
-    if (RESULTS.includes(hold.dataset.hold)) { window.bdh.hold.state(hold, "idle"); renderFeed(); }
+
+  // A result line under the control that sent the request: an icon in its colour (a spinner while
+  // pending), the state word in bold, then the detail. Amber and red clear after CLEAR_AFTER.
+  function showResult(slot, text) {
+    const box = $(SLOTS[slot]);
+    clearTimeout(clearTimers[slot]);
+    clear(box);
+    shownCause[slot] = (text && text.cause) || null;
+    if (!text) { box.hidden = true; delete box.dataset.tone; return; }
+    box.dataset.tone = text.tone;
+    if (text.tone === "pending") box.appendChild(node("span", "", "pk-spinner"));
+    else if (ICONS[text.tone]) {
+      const icon = node("i", "", `fa-solid ${ICONS[text.tone]} pk-ricon`);
+      icon.setAttribute("aria-hidden", "true");
+      box.appendChild(icon);
+    }
+    box.appendChild(node("strong", text.words));
+    if (text.detail) box.appendChild(node("span", ` ${text.detail}`, "pk-detail"));
+    box.hidden = false;
+    if (text.tone === "warn" || text.tone === "bad") {
+      clearTimers[slot] = setTimeout(() => { showResult(slot, null); renderFeed(); }, CLEAR_AFTER);
+    }
+  }
+  function showAll(text) { Object.keys(SLOTS).forEach((slot) => showResult(slot, text)); }
+  function rerender() { if (latest) render(); else renderFeed(); }
+  // The command's status, worded for what it was (kind) and what to call it (ctx).
+  function statusUrl(entry) {
+    const query = new URLSearchParams({ kind: entry.kind });
+    if (entry.portions) query.set("portions", String(entry.portions));
+    Object.keys(entry.ctx || {}).forEach((key) => { if (entry.ctx[key]) query.set(key, entry.ctx[key]); });
+    return `${app.dataset.commandUrl.replace("ID", encodeURIComponent(entry.command_id))}?${query}`;
+  }
+  // Follow one command until the hub says it's final; "Fed" only when the feeder's own
+  // record shows it (the connector reports it against this command).
+  async function follow(entry) {
+    for (let tries = 0; tries < POLL_TRIES && !entry.final; tries += 1) {
+      try {
+        const res = await request(statusUrl(entry));
+        const was = JSON.stringify(entry.text);
+        const text = { ...res.text, cause: causeOf(entry, res) };
+        if (res.final && text.cause && entry.kind === "feed") await withTime(entry, text);
+        entry.text = text;
+        entry.final = res.final;
+        entry.at = res.at || entry.at;
+        if (res.state === "refused" && res.reason === "offline") offlineAt[entry.key] = (latest && latest.updated_at) || 0;
+        if (latestIn(entry.slot) === entry && (entry.final || JSON.stringify(text) !== was)) showResult(entry.slot, text);
+        if (entry.final) rerender();
+        else renderRequests();
+      } catch (error) {
+        // Keep the last answer; the hub still has the request.
+      }
+      if (!entry.final) await new Promise((resolve) => { setTimeout(resolve, tries < 10 ? 1500 : 5000); });
+    }
+    if (!entry.final) {
+      // The page stopped asking without a final answer: say so, give the controls back, and send
+      // nothing again (the hub may still carry it out).
+      entry.final = true;
+      entry.text = notConfirmed(entry.kind, entry.ctx);
+      if (latestIn(entry.slot) === entry) showResult(entry.slot, entry.text);
+      rerender();
+    }
+    refresh();
+  }
+  // Which blocked reason a refusal gives (so the amber line doesn't repeat it).
+  function causeOf(entry, res) {
+    if (res.state !== "refused") return null;
+    if (res.reason === "offline" || res.reason === "busy") return res.reason;
+    if (entry.kind !== "feed") return null;
+    return { rate_limited: "too_soon", cap_reached: "limit" }[res.reason] || null;
+  }
+  // A feed turned away as too soon or over the limit: once the page knows when it can feed
+  // again, the result says it ("Try again in 1:01." / "Try again at 3:36 AM.").
+  async function withTime(entry, text) {
+    await refresh();
+    const device = latest && latest.feeders.find((item) => item.key === entry.key);
+    const left = device ? waitFor(device) : 0;
+    if (left > 0) Object.assign(text, retryText("feed", left));
+  }
+  function retryText(kind, left) {
+    const limit = left > COUNTDOWN;
+    if (kind !== "feed") return { detail: limit ? `Try again at ${atText(left)}.` : `Try again in ${clock(left)}.` };
+    return limit ? { detail: `Feeding limit reached. Try again at ${atText(left)}.`, cause: "limit" } :
+      { detail: `Too soon after the last feed. Try again in ${clock(left)}.`, cause: "too_soon" };
+  }
+  // Sheet errors the page explains; "cancelled" (the person let go) says nothing.
+  function sheetError(error, kind, slot, ctx) {
+    const code = error && error.code;
+    if (code === "cancelled") return;
+    if (code === "no_shell") { noSheet = true; return; }
+    if (code === "timeout") {
+      showResult(slot, notConfirmed(kind, ctx));
+      return;
+    }
+    if (code === "rate_limited" && typeof error.retry_after === "number") {
+      showResult(slot, { tone: "bad", words: "Not sent", ...retryText(kind, Math.ceil(error.retry_after)) });
+      return;
+    }
+    // Never the hub's own message: it can name reasons a guest shouldn't see.
+    showResult(slot, { tone: "bad", words: "Not sent", detail: "Try again." });
+  }
+  // kind: feed, meal_save, meal_remove, pause or resume (the words its result is shown in);
+  // slot: the tab it came from. extra: {portions, ctx, row, day}.
+  async function ask(device, control, value, kind, slot, extra = {}) {
+    if (asking || pending(slot)) return;
+    asking = true;
+    showResult(slot, null);
+    const before = JSON.parse(JSON.stringify(device));
+    rerender();
+    try {
+      const res = await window.bdh.confirm({ key: device.key, control, value, request_id: newId() });
+      held[slot] = before;
+      const entry = { command_id: res.command_id, key: device.key, kind, slot, at: now(), final: false,
+        ctx: {}, ...extra };
+      entry.text = { tone: "pending", words: SENDING[kind](entry.ctx), detail: "" };
+      mine.unshift(entry);
+      showResult(slot, entry.text);
+      follow(entry);
+    } catch (error) {
+      sheetError(error, kind, slot, extra.ctx);
+    } finally {
+      asking = false;
+      rerender();
+    }
+  }
+  go.addEventListener("click", () => {
+    const device = feeder();
+    if (blocked() || pending("today") || !device) return;
+    ask(device, "feed", chosen, "feed", "today", { portions: chosen, ctx: { amount: cupsFor(device, chosen) || "" } });
   });
-  hold.addEventListener("bdh:holdcancel", renderFeed);
 
   function canEdit() {
-    return Boolean(latest && latest.is_admin && !latest.stale && !latest.error &&
-      latest.device && latest.device.online === true && latest.device.plan_editable);
+    const device = feeder();
+    return Boolean(latest && latest.is_admin && !latest.stale && !latest.error && connected(device) &&
+      device.online === true && device.plan_editable && hasSheet() && !noSheet);
   }
   function renderSchedule() {
-    const device = latest && latest.device;
-    // Each editor amount in the same words as the feed chips ("2 portions · 0.2 cup").
-    ((device && device.amount_choices) || []).forEach((choice) => {
+    const live = feeder();
+    const device = stable(live);
+    ((live && live.amount_choices) || []).forEach((choice) => {
       const option = $("meal-portions").querySelector(`option[value="${choice.portions}"]`);
       if (option) option.textContent = choice.label;
     });
     const editable = canEdit();
-    $("add-meal").disabled = !editable;
-    $("pause-day").disabled = !editable;
+    // Hidden, not greyed, when they can't be used here; held while a change is open.
+    const busy = pending("schedule");
+    const open = busy ? latestIn("schedule") : null;
+    $("schedule-actions").hidden = !editable;
+    $("schedule-actions").setAttribute("aria-busy", String(busy));
     const dayState = device && device.plan_days.find((entry) => entry.day === day());
-    $("pause-day").textContent = dayState && dayState.paused ? "Resume day" : "Pause day";
-    $("schedule-note").textContent = !device ? "No schedule from PETKIT yet." :
-      `Times are ${device.zone_label}${dayState && dayState.paused ? " · Paused" : ""}`;
+    const paused = Boolean(dayState && dayState.paused);
+    const pause = $("pause-day");
+    pause.textContent = paused ? "Resume day" : "Pause day";
+    pause.disabled = busy;
+    pause.classList.toggle("pk-busy", Boolean(open && open.day === day() && (open.kind === "pause" || open.kind === "resume")));
+    $("add-meal").disabled = busy;
+    $("day-paused").hidden = !paused;
+    $("schedule-note").textContent = !device ? "No schedule from PetKit yet." : `Times are ${device.zone_label}`;
     const list = $("meal-list");
     clear(list);
     const rows = device ? device.schedule.filter((meal) => meal.day === day()) : [];
     if (!rows.length) list.appendChild(node("p", "No meals this day.", "pk-note"));
     rows.forEach((meal) => {
-      const row = node("div", "", "pk-meal-row");
+      const row = node("div", "", `pk-meal-row${meal.paused ? " pk-paused" : ""}`);
       row.appendChild(node("span", timeText(meal.time), "pk-meal-clock"));
       const detail = node("div", "", "pk-grow");
-      detail.append(node("strong", meal.name),
-        node("p", `${withCups(meal.amount, meal.cups)}${meal.paused ? " · Paused" : ""}`, "pk-muted"));
+      detail.append(node("strong", meal.name), node("p", withCups(meal.amount, meal.cups), "pk-muted"));
       row.appendChild(detail);
+      if (meal.paused) row.appendChild(node("span", "Paused", "pk-day-chip"));
+      // The row being changed keeps its old values, with a spinner, until the hub's answer.
+      if (open && open.row && open.row.day === meal.day && open.row.seconds === meal.seconds) {
+        row.appendChild(node("span", "", "pk-spinner"));
+      }
       if (editable) {
         const actions = node("div", "", "pk-actions");
         actions.append(button("Edit", () => openMeal(meal)),
-          button("Remove", () => preparePlan({ operation: "remove", day: day(), original_seconds: meal.seconds })));
+          button("Remove", () => change({ operation: "remove", day: day(), original_seconds: meal.seconds },
+            "meal_remove", { ctx: { name: meal.name }, row: { day: meal.day, seconds: meal.seconds } })));
+        actions.querySelectorAll("button").forEach((entry) => { entry.disabled = busy; });
         row.appendChild(actions);
       }
       list.appendChild(row);
     });
   }
+  function change(edit, kind, extra) {
+    if (!canEdit() || pending("schedule")) return;
+    const device = feeder();
+    ask(device, "petkit_schedule_edit", { change: edit, revision: device.plan_revision }, kind, "schedule", extra);
+  }
   function renderRecords() {
+    const device = feeder();
     const list = $("record-list");
     clear(list);
-    const records = latest.device ? latest.device.history : [];
+    const records = device ? device.history : [];
     if (!records.length) list.appendChild(node("p", "No records today.", "pk-note"));
     records.forEach((record) => {
       const row = node("div", "", "pk-record-row");
-      // "Today 8:20 AM": worked out by the hub, in its zone and time format.
-      const when = record.when || `${record.date} ${record.time}`;
-      row.appendChild(node("span", when, "pk-muted pk-when"));
+      row.appendChild(node("span", record.when || `${record.date} ${record.time}`, "pk-muted pk-when"));
       const detail = node("div", "", "pk-grow");
-      // The amount ("1 portion · 0.1 cup") never splits, so no line starts with "·".
       const line = node("p", `${record.source} · `, "pk-muted");
       line.appendChild(node("span", withCups(record.amount, record.cups), "pk-record-amount"));
       detail.append(node("strong", record.name), line);
       row.append(detail, node("span", record.outcome, "pk-muted"));
       list.appendChild(row);
     });
+    renderRequests();
+  }
+  // "Requested here": what this page asked for, and anything the hub still has open.
+  function renderRequests() {
+    const device = feeder();
     const requests = $("request-list");
     clear(requests);
-    if (!latest.actions.length) requests.appendChild(node("p", "None yet.", "pk-note"));
-    latest.actions.forEach((action) => {
+    const seen = new Set(mine.map((entry) => entry.command_id));
+    const open = ((device && device.open) || []).filter((entry) => !seen.has(entry.command_id))
+      .map((entry) => ({ command_id: entry.command_id, at: entry.at, text: entry.text }));
+    const rows = mine.concat(open);
+    if (!rows.length) requests.appendChild(node("p", "None yet.", "pk-note"));
+    rows.forEach((entry) => {
       const row = node("div", "", "pk-record-row");
       const detail = node("div", "", "pk-grow");
-      detail.append(node("strong", action.summary), node("p", action.message, "pk-muted"),
-        node("p", hubTime(new Date(action.time), { dateStyle: "medium", timeStyle: "short" }), "pk-muted"));
-      row.append(detail, node("span", action.state, "pk-tag"));
+      const title = entry.kind === "feed" ? `Feed ${portionsText(entry.portions)}` :
+        entry.kind ? "Schedule change" : "Request";
+      detail.append(node("strong", title));
+      if (entry.text && entry.text.detail) detail.appendChild(node("p", entry.text.detail, "pk-muted"));
+      if (entry.at) detail.appendChild(node("p", hubTime(new Date(entry.at * 1000), { dateStyle: "medium", timeStyle: "short" }), "pk-muted"));
+      row.append(detail, node("span", entry.text ? entry.text.words : "", "pk-tag"));
       requests.appendChild(row);
     });
   }
   function renderFood(device) {
     const food = $("food-status");
-    // Amber when the feeder is reporting and says low, or is online but not reporting a level.
     const live = Boolean(device && !latest.stale && device.online === true);
     const level = !device ? null : device.food_low;
     const warn = level === true || (level === null && live);
@@ -340,26 +443,45 @@
     if (warn) food.innerHTML = `${WARN_ICON}${text}`;
     else food.textContent = text;
   }
+  function renderSwitcher() {
+    const pick = $("feeder-pick");
+    const many = latest.feeders.length > 1;
+    $("feeder-switch").hidden = !many;
+    if (!many) return;
+    const current = feeder();
+    clear(pick);
+    latest.feeders.forEach((entry) => {
+      const option = node("option", entry.name);
+      option.value = entry.id;
+      option.selected = entry === current;
+      pick.appendChild(option);
+    });
+  }
   function renderDevice() {
-    const device = latest.device;
+    const device = feeder();
     $("device-name").textContent = device ? device.model : "Feeder";
     const name = device ? String(device.name || "").trim() : "";
     const sub = device && name.toLowerCase() !== String(device.model || "").trim().toLowerCase() ? name : "";
     $("device-sub").textContent = sub;
     $("device-sub").hidden = !sub;
-    const online = !device || latest.stale ? "unknown" : device.online === true ? "yes" :
-      device.online === false ? "no" : "unknown";
+    // A feed just turned away as offline says Offline at once, until a newer status comes in.
+    const hinted = Boolean(device && device.key in offlineAt && (latest.updated_at || 0) <= offlineAt[device.key]);
+    const online = !device ? "unknown" : hinted ? "no" : latest.stale ? "unknown" :
+      device.online === true ? "yes" : device.online === false ? "no" : "unknown";
     $("online").dataset.online = online;
     $("online-text").textContent = { yes: "Online", no: "Offline", unknown: "Unknown" }[online];
     renderFood(device);
     $("desiccant").textContent = device && device.desiccant_days !== null ? `${device.desiccant_days} days left` : "Unknown";
-    const today = device && device.today;
+    // Today's count and the next meal keep what the feeder last reported while a request is open.
+    const view = stable(device);
+    const today = view && view.today;
     $("today-fact").hidden = !today;
     $("today-meals").textContent = today ? `${today.done} of ${today.planned} meal${today.planned === 1 ? "" : "s"}` : "";
-    const next = device && device.next_meal;
+    const pausedToday = Boolean(view && view.plan_days.some((entry) => entry.day === view.weekday && entry.paused));
+    $("next-paused").hidden = !pausedToday;
+    const next = view && view.next_meal;
     $("next-time").textContent = next ? timeText(next.time) : "--:--";
     $("next-name").textContent = next ? next.name : "No meal scheduled";
-    // "Today" is the feeder's day, worked out by the hub, not the browser's.
     $("next-detail").textContent = next ?
       `${next.is_today ? "" : `${next.day_name} · `}${withCups(next.amount, next.cups)}` : "";
   }
@@ -369,7 +491,7 @@
     $("sync-label").textContent = latest.updated_at ?
       `Updated ${hubTime(new Date(latest.updated_at * 1000), { hour: "numeric", minute: "2-digit" })}` :
       "Not synced yet";
-    applyFeed(latest.feed);
+    renderSwitcher();
     renderDevice();
     renderFeed();
     renderSchedule();
@@ -379,17 +501,21 @@
     // One request at a time; a refresh asked for meanwhile runs once it's done.
     if (loading) { again = true; return; }
     loading = true;
-    const mine = ++requested;
+    const mineSeq = ++requested;
     $("refresh").disabled = true;
     try {
       const body = await request(app.dataset.stateUrl);
-      if (mine > shown) { shown = mine; latest = body; render(); }
+      if (mineSeq > shown) {
+        shown = mineSeq;
+        clockOffset = typeof body.now === "number" ? body.now - Date.now() / 1000 : 0;
+        latest = body;
+        render();
+      }
     } catch (error) {
-      if (mine > shown) {
-        shown = mine;
+      if (mineSeq > shown) {
+        shown = mineSeq;
         latest = null;
-        $("add-meal").disabled = true;
-        $("pause-day").disabled = true;
+        $("schedule-actions").hidden = true;
         clear($("meal-list"));
         $("meal-list").appendChild(node("p", "Schedule unavailable.", "pk-note"));
         $("online").dataset.online = "unknown";
@@ -403,28 +529,11 @@
       if (again) { again = false; refresh(); }
     }
   }
-  async function prepare(url, payload, dialogId) {
-    if (preparing) return;
-    preparing = true;
-    if (dialogId) $(dialogId).close();
-    try {
-      draft = await request(url, payload);
-      $("review-summary").textContent = draft.summary;
-      $("send-confirm").disabled = false;
-      $("send-confirm").textContent = "Save";
-      $("review-dialog").showModal();
-      message("result", "");
-    } catch (error) { message("result", error.message); }
-    finally { preparing = false; }
-  }
-  function preparePlan(change, dialogId) {
-    if (!canEdit()) return;
-    return prepare(app.dataset.planUrl, { change, revision: latest.device.plan_revision }, dialogId);
-  }
   function openMeal(meal = null) {
     originalSeconds = meal ? meal.seconds : null;
+    const device = feeder();
     $("meal-title").textContent = meal ? "Edit meal" : "Add a meal";
-    $("meal-day-label").textContent = `${$("schedule-day").selectedOptions[0].textContent} · ${latest.device.zone_label}`;
+    $("meal-day-label").textContent = `${$("schedule-day").selectedOptions[0].textContent} · ${device.zone_label}`;
     $("meal-name").value = meal ? meal.name : "Meal";
     $("meal-clock").value = meal ? meal.time : "08:00";
     $("meal-portions").value = String(meal ? meal.portions : 1);
@@ -435,10 +544,10 @@
   const tabs = Array.from(document.querySelectorAll("[data-tab]"));
   function selectTab(tab) {
     tabs.forEach((entry) => {
-      const selected = entry === tab;
-      entry.setAttribute("aria-selected", String(selected));
-      entry.tabIndex = selected ? 0 : -1;
-      $(entry.dataset.tab).hidden = !selected;
+      const isSelected = entry === tab;
+      entry.setAttribute("aria-selected", String(isSelected));
+      entry.tabIndex = isSelected ? 0 : -1;
+      $(entry.dataset.tab).hidden = !isSelected;
     });
   }
   tabs.forEach((tab, index) => {
@@ -453,46 +562,33 @@
   });
   $("meal-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    const change = { operation: originalSeconds === null ? "add" : "edit", day: day(),
+    const edit = { operation: originalSeconds === null ? "add" : "edit", day: day(),
       time: $("meal-clock").value, name: $("meal-name").value, portions: Number($("meal-portions").value) };
-    if (originalSeconds !== null) change.original_seconds = originalSeconds;
-    preparePlan(change, "meal-dialog");
-  });
-  $("send-confirm").addEventListener("click", async () => {
-    if (!draft) return;
-    const pending = draft;
-    draft = null;
-    $("send-confirm").disabled = true;
-    $("send-confirm").textContent = "Saving";
-    try { message("result", (await request(pending.confirm_url, {})).message); }
-    catch (error) { message("result", `${error.message} No automatic retry will be made.`); }
-    $("review-dialog").close();
-    refresh();
+    if (originalSeconds !== null) edit.original_seconds = originalSeconds;
+    $("meal-dialog").close();
+    const name = edit.name.trim() || "Meal";
+    const extra = { ctx: { name, when: `${DAY_NAMES[edit.day - 1].slice(0, 3)} ${timeText(edit.time)}` } };
+    if (originalSeconds !== null) extra.row = { day: edit.day, seconds: originalSeconds };
+    change(edit, "meal_save", extra);
   });
   $("add-meal").addEventListener("click", () => openMeal());
   $("pause-day").addEventListener("click", () => {
-    const current = latest.device.plan_days.find((entry) => entry.day === day());
-    preparePlan({ operation: "pause", day: day(), paused: !current.paused });
+    const current = stable(feeder()).plan_days.find((entry) => entry.day === day());
+    const paused = Boolean(current && current.paused);
+    change({ operation: "pause", day: day(), paused: !paused }, paused ? "resume" : "pause",
+      { day: day(), ctx: { day: DAY_NAMES[day() - 1] } });
+  });
+  $("feeder-pick").addEventListener("change", (event) => {
+    selected = event.target.value;
+    picked = false;
+    showAll(null);
+    render();
   });
   $("schedule-day").addEventListener("change", renderSchedule);
   $("refresh").addEventListener("click", refresh);
   // The SDK's scripts load after this one (end of <body>).
-  document.addEventListener("DOMContentLoaded", () => {
-    if (hasHold()) {
-      window.bdh.hold(hold, async () => {
-        // What the screen showed when the hold completed: amount, account and feeder.
-        const count = chosen;
-        const scope = feedNow && feedNow.scope;
-        if (!scope) return { state: "err", label: "Not sent", sub: "Not ready", reset: 6000 };
-        const result = await send(app.dataset.feedUrl, { intent: newIntent(), portions: count, scope }, applyFeed);
-        if (result.state === "ok") result.toast = `Fed ${portionsText(count)}`;
-        refresh();
-        return result;
-      });
-    }
-    renderFeed();
-  });
+  document.addEventListener("DOMContentLoaded", renderFeed);
   refresh();
-  setInterval(renderFeed, 250);
+  setInterval(renderFeed, 1000);
   setInterval(() => { if (!document.hidden) refresh(); }, 15000);
 })();

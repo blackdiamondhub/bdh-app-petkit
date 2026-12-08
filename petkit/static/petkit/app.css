@@ -1,4 +1,4 @@
-/* PETKIT. Every class is pk- prefixed: the runtime loads Bootstrap, and a bare
+/* PetKit. Every class is pk- prefixed: the runtime loads Bootstrap, and a bare
  * .badge/.row/.card/.button would pick up its rules (the Online badge vanished
  * that way). Kiosk text is 16 px or larger; touch targets 48 px or larger. */
 :root {
@@ -17,6 +17,8 @@
   --cp-offline: #c0392b;
   --cp-warning: #b45309;
   --cp-warning-soft: #fdf3e2;
+  --cp-danger: #b42318;
+  --cp-success: #1a7f37;
   --cp-overlay: rgba(255, 255, 255, 0.8);
 }
 /* Night 18:00-06:00, the hub's warm palette (body.theme-night). */
@@ -36,6 +38,8 @@ body.theme-night {
   --cp-offline: #f87171;
   --cp-warning: #fbbf24;
   --cp-warning-soft: rgba(251, 191, 36, 0.12);
+  --cp-danger: #f87171;
+  --cp-success: #4ade80;
   --cp-overlay: rgba(11, 9, 7, 0.85);
 }
 body.petkit-page { background: var(--cp-bg); color: var(--cp-text); font-size: 18px; line-height: 1.45; }
@@ -112,6 +116,8 @@ body.petkit-page { background: var(--cp-bg); color: var(--cp-text); font-size: 1
 }
 .pk-button:hover:not(:disabled) { background: var(--cp-accent-hover); }
 .pk-button.pk-secondary { background: var(--cp-surface); color: var(--cp-text); border-color: var(--cp-border); }
+/* Outline buttons stay outlined on hover and after a tap (no dark "pressed" look). */
+.pk-button.pk-secondary:hover:not(:disabled) { background: var(--cp-surface-soft); }
 .pk-button:disabled { opacity: .5; cursor: not-allowed; }
 .pk-toolbar { flex-wrap: wrap; margin-bottom: 12px; }
 #meal-list, #record-list, #request-list { margin-top: 8px; }
@@ -178,3 +184,41 @@ body.petkit-page { background: var(--cp-bg); color: var(--cp-text); font-size: 1
   .pk-feed-head > * + * { margin-left: 0; }
   .pk-feed-head > * { white-space: nowrap; }
 }
+/* 0.3.0: feeding goes through the hub's sheet; a plain button, its result line, the feeder switch. */
+.pk-feed-go { width: 100%; min-height: 72px; flex-direction: column; font-size: 22px; }
+.pk-feed-go .pk-go-sub { font-size: 16px; font-weight: 400; opacity: .85; }
+/* A command's result, under the control that sent it: icon, bold state word, plain detail. */
+.pk-result { display: flex; align-items: baseline; flex-wrap: wrap; margin-top: 12px; font-size: 18px; overflow-wrap: anywhere; }
+.pk-result > strong { margin-right: 6px; }
+.pk-result .pk-ricon, .pk-result .pk-spinner { margin-right: 10px; flex: none; }
+.pk-result .pk-detail { color: var(--cp-text); }
+.pk-result[data-tone="good"] strong, .pk-result[data-tone="good"] .pk-ricon { color: var(--cp-success); }
+.pk-result[data-tone="warn"] strong, .pk-result[data-tone="warn"] .pk-ricon { color: var(--cp-warning); }
+.pk-result[data-tone="bad"] strong, .pk-result[data-tone="bad"] .pk-ricon { color: var(--cp-danger); }
+.pk-result[data-tone="neutral"] strong, .pk-result[data-tone="neutral"] .pk-ricon { color: var(--cp-text-muted); }
+#schedule-result { margin: 0 0 8px; }
+/* Why the feed button is dimmed: an amber line above it. */
+.pk-why { display: flex; align-items: center; margin: 0 0 12px; padding: 12px 16px; border-radius: 12px;
+  background: var(--cp-warning-soft); color: var(--cp-text); }
+.pk-why i { margin-right: 10px; color: var(--cp-warning); flex: none; }
+/* While a request is open the control stays as the person left it, held, with a spinner. */
+.pk-spinner { display: inline-block; width: 18px; height: 18px; vertical-align: -3px;
+  border: 3px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: pk-spin .9s linear infinite; }
+.pk-meal-row > .pk-spinner { color: var(--cp-text-muted); }
+.pk-feed-go.pk-busy .pk-go-label::before, #pause-day.pk-busy::before {
+  content: ""; display: inline-block; width: 18px; height: 18px; margin-right: 12px; vertical-align: -3px;
+  border: 3px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: pk-spin .9s linear infinite; }
+.pk-button.pk-busy:disabled { opacity: .8; cursor: progress; }
+@keyframes pk-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .pk-spinner, .pk-feed-go.pk-busy .pk-go-label::before, #pause-day.pk-busy::before { animation: none; }
+}
+/* A paused day: a grey chip by the Day picker and on each of its meals, which are dimmed. */
+.pk-day { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.pk-day-chip { display: inline-flex; align-items: center; min-height: 32px; padding: 2px 12px; border-radius: 999px;
+  background: var(--cp-surface-soft); border: 1px solid var(--cp-border); color: var(--cp-text-muted);
+  font-size: 16px; font-weight: 600; white-space: nowrap; }
+.pk-meal-row.pk-paused > .pk-meal-clock, .pk-meal-row.pk-paused > .pk-grow { opacity: .5; }
+.pk-paused-today { margin: 8px 0 0 !important; }
+.pk-switch { display: flex; align-items: center; gap: 12px; margin: 0 0 12px; font-weight: 600; }
+.pk-switch select { flex: 1; max-width: 420px; }
