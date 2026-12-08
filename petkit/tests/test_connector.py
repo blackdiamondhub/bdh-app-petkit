@@ -37,6 +37,7 @@ from petkit.connector import (
     worker,
     write,
 )
+from petkit.connector.errors import AppError
 from petkit.plugin import spec
 
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -355,6 +356,71 @@ class FeedTests(ConnectorCase):
             self.assertEqual(self.state(res), ("refused", "connector_changed"))
         self.assertEqual(self.vendor.writes, [])
         self.assertEqual(self.gate.left("123"), 0)
+
+    def at_write(self, *, second):
+        """``cloud.credentials`` answers as saved at the first look; ``second()`` is the look at the write."""
+        calls = []
+
+        def credentials():
+            calls.append(1)
+            return CREDENTIALS if len(calls) == 1 else second()
+
+        patcher = mock.patch.object(cloud, "credentials", credentials)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def assert_not_sent_after_the_permit(self, res):
+        self.assertNotIn(self.state(res)[0], ("refused", "dispatched", "observed"))  # no answer: uncertain
+        self.assertEqual(self.vendor.writes, [])
+        self.assertEqual(self.hub.writes_permitted(res["command_id"]), 1)
+        self.assertEqual(self.gate.left("123"), 0)  # nothing went out: the cooldown is given back
+
+    def test_an_account_change_while_the_hub_answers_sends_nothing(self):
+        calls = self.at_write(second=lambda: ("other@example.invalid", "pw", "US"))
+        res = self.feed(1)
+        self.assertEqual(len(calls), 2)
+        self.assert_not_sent_after_the_permit(res)
+
+    def test_signed_out_or_unreadable_at_the_write_sends_nothing(self):
+        def unreadable():
+            raise AppError("the hub didn't answer")
+
+        for name, second in (("signed out", lambda: ("", "", "US")), ("unreadable", unreadable)):
+            with self.subTest(name):
+                self.at_write(second=second)
+                res = self.feed(1)
+                self.assert_not_sent_after_the_permit(res)
+                self.hub.advance(130)
+
+    def test_a_new_password_for_the_same_account_still_feeds(self):
+        self.at_write(second=lambda: (CREDENTIALS[0], "new-password", CREDENTIALS[2]))
+        res = self.feed(1)
+        self.assertEqual(self.state(res), ("dispatched", None))
+        self.assertEqual(len(self.vendor.writes), 1)
+
+    def test_the_send_by_time_is_checked_at_the_write_itself(self):
+        late = mock.patch.object(ap, "_clock", lambda: 4e12)
+        self.addCleanup(mock.patch.stopall)
+
+        def second():
+            late.start()  # time passes after the permit, before the write
+            return CREDENTIALS
+
+        self.at_write(second=second)
+        res = self.feed(1)
+        late.stop()
+        self.assertEqual(self.vendor.writes, [])
+        self.assertEqual(self.gate.left("123"), 0)
+        self.assertNotIn(self.state(res)[0], ("dispatched", "observed"))
+
+    def test_a_schedule_save_checks_the_account_at_the_write_too(self):
+        self.at_write(second=lambda: ("other@example.invalid", "pw", "US"))
+        res = self.hub.confirm(self.key, "petkit_schedule_edit", {
+            "change": {"operation": "pause", "day": 1, "paused": True}, "revision": domain.revision(plan())})
+        self.assertEqual(self.cloud.saves, [])
+        self.assertEqual(self.vendor.writes, [])
+        self.assertNotIn(self.state(res)[0], ("refused", "dispatched", "observed"))
 
     @property
     def _sync_reads(self):

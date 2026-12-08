@@ -8,7 +8,12 @@ Feed:
    online, idle, no fault, and no more than the verified 5 portions.
 3. Take the two-minute cooldown (``gate``), shared by every principal.
 4. ``ap.preflight(cmd)``: the hub's one write permit, checked last.
-5. One manual feed. Never retried.
+5. Right at the write (same permit, no new deadline): the saved account is
+   read again and must still be the one checked, and the command's send-by
+   time must not have passed. If either fails, nothing is sent: the attempt
+   ends with no answer (the hub reports it "Not confirmed") and the cooldown
+   is given back, since nothing went out.
+6. One manual feed. Never retried.
 
 A refusal at 1-4 sends nothing and gives the cooldown back. Once preflight
 has passed this never returns ``Refused``; if the send raises, the runtime
@@ -32,6 +37,10 @@ log = logging.getLogger(__name__)
 
 FEED = "feed"
 SCHEDULE = "petkit_schedule_edit"
+
+
+class _NotSent(Exception):
+    """After the permit, a check right at the write failed: nothing was sent."""
 
 
 class _Refuse(Exception):
@@ -58,7 +67,12 @@ def execute(appliance, cmd):
     ctx = contextvars.copy_context()
     operation = _feed if cmd.control == FEED else _schedule
     try:
-        result = cloud.bridge.call(operation, current, pin, cmd, ctx, state)
+        result = cloud.bridge.call(operation, current, current, pin, cmd, ctx, state)
+    except _NotSent as exc:
+        # Past the permit the S4 seam allows no refusal: no answer, so the hub says "Not confirmed".
+        log.info("PetKit %s %s not sent (%s)", cmd.control, cmd.attempt_id, exc)
+        _release(pin, state)
+        return None
     except _Refuse as exc:
         _release(pin, state)
         return ap.Refused(exc.reason, exc.message)
@@ -118,7 +132,20 @@ async def _permit(ctx, cmd, state):
     state["passed"] = True
 
 
-async def _feed(client, pin, cmd, ctx, state):
+async def _at_write(ctx, cmd, current):
+    """Right before the one vendor write: still the account it was checked against, still in time."""
+    try:
+        now = await asyncio.to_thread(ctx.run, cloud.credentials)
+    except Exception:  # noqa: BLE001 - any failure to re-read fails closed: nothing is sent
+        raise _NotSent("the account couldn't be read again") from None
+    # The account is the email and country; a new password for it is the same account.
+    if not all(now[:2]) or cloud.account_hash(now) != cloud.account_hash(current):
+        raise _NotSent("the account changed while the hub answered")
+    if ap._clock() >= cmd.send_by:
+        raise _NotSent("the command's send-by time passed")
+
+
+async def _feed(client, current, pin, cmd, ctx, state):
     device = (await _fresh(client, pin))["public"]
     if not device["supported"]:
         raise _Refuse("device_refused", device["control_note"])
@@ -135,10 +162,11 @@ async def _feed(client, pin, cmd, ctx, state):
     if state["claim"] is None:
         raise _Refuse("busy", "Wait two minutes between feeds.")
     await _permit(ctx, cmd, state)
+    await _at_write(ctx, cmd, current)
     return await cloud.feed(client, pin[1], cmd.value * 10)
 
 
-async def _schedule(client, pin, cmd, ctx, state):
+async def _schedule(client, current, pin, cmd, ctx, state):
     entry = await _fresh(client, pin)
     device = entry["public"]
     value = cmd.value if isinstance(cmd.value, dict) else {}
@@ -152,4 +180,5 @@ async def _schedule(client, pin, cmd, ctx, state):
     except domain.InvalidPlan as exc:
         raise _Refuse("invalid_value", str(exc)) from None
     await _permit(ctx, cmd, state)
+    await _at_write(ctx, cmd, current)
     await cloud.save_plan(client, pin[1], updated)
