@@ -31,8 +31,8 @@ spec = PluginSpec(
                 help="Guest feeding is moving to the hub's \"Guests can feed\" switch. Until then "
                      "guests can't feed, whatever this says."),
     ),
-    # The connector half: the hub sends commands to petkit.connector.execute.
-    connector="petkit.connector",
+    # The connector half: the hub sends commands to petkit.connector.write.execute.
+    connector="petkit.connector.write",
     appliance_types=("pet_feeder/1", "petkit.feeder/1"),
     extensions=(PETKIT_FEEDER,),
     sources=("self",),

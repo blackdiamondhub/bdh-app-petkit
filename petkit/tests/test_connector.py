@@ -487,7 +487,9 @@ class SourceGuardTests(SimpleTestCase):
         self.assertEqual(list(self.calls(probe)), ["feed"])
 
     def test_execute_is_the_spec_connector_and_the_ui_has_no_feed_path(self):
-        self.assertEqual(spec.connector, "petkit.connector")
+        self.assertEqual(spec.connector, "petkit.connector.write")
+        import importlib
+        self.assertTrue(callable(importlib.import_module(spec.connector).execute))
         ui = "\n".join(p.read_text(encoding="utf-8") for p in (PACKAGE / "ui").glob("*.py"))
         self.assertNotIn("connector.write", ui)
         self.assertNotIn("connector import write", ui)

@@ -2,7 +2,7 @@
 
 The rest of the app imports only this module from ``connector/`` (``bdh_sdk.lint``
 enforces it). Nothing here writes to PetKit: feeding and schedule changes go
-through the hub, which calls ``connector.execute``.
+through the hub, which calls ``connector.write.execute``.
 """
 
 import time

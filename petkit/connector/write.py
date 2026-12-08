@@ -1,4 +1,4 @@
-"""``execute(appliance, cmd)`` (via ``connector.execute``): one hub command attempt, and the only code that writes to PetKit.
+"""``execute(appliance, cmd)`` (``PluginSpec.connector``): one hub command attempt, and the only code that writes to PetKit.
 
 Feed:
 
