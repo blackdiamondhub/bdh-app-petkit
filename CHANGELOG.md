@@ -2,7 +2,7 @@
 
 ## 0.3.0b1 (unreleased)
 
-PetKit becomes a hub connector on bdh-sdk 0.66.0b2 (the appliance model, M5).
+PetKit becomes a hub connector on bdh-sdk 0.66.0b3 (the appliance model, M5).
 
 - Feeders are proposed to the hub and an admin connects each one under Settings → Connectors; readings show before that, feeding doesn't (fail closed, upgrades included).
 - Feeding and schedule saves go through the hub's hold-to-confirm sheet and its limits, then `connector.execute`; the app's own confirm page and drafts are gone (migration 0003 cancels open drafts).

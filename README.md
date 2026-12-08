@@ -80,7 +80,7 @@ silently convert unknown food/connection state into OK.
 Run on the shared Linux builder or CI:
 
 ```sh
-python -m pip install "bdh-sdk[runtime] @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.66.0b2/bdh_sdk-0.66.0b2-py3-none-any.whl"
+python -m pip install "bdh-sdk[runtime] @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.66.0b3/bdh_sdk-0.66.0b3-py3-none-any.whl"
 python -m pip install -e ".[test]"
 python -m django test petkit --settings=tests_settings --exclude-tag=browser -v 2
 python -m bdh_sdk.lint petkit
