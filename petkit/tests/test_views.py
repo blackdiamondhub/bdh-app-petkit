@@ -10,7 +10,7 @@ from bdh_sdk.tools import ToolError
 from django.apps import apps as django_apps
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
-from django.test import Client, SimpleTestCase, TransactionTestCase
+from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase
 from django.urls import reverse
 
 from petkit.connector import cloud, reads, snapshot
@@ -20,7 +20,9 @@ from petkit.ui import assistant, homepage, settings, views
 KEY = "kitchen_feeder"
 
 
-class PageCase(SimpleTestCase):
+class PageCase(TestCase):
+    # A TestCase, not SimpleTestCase: under the hub the page's {% csrf_token %} is kept in the
+    # hub's database-backed session, so rendering it writes to the database.
     def setUp(self):
         for target, attr, value in ((cloud, "credentials", lambda: CREDENTIALS),
                                     (views, "is_admin", lambda request: self.admin)):
