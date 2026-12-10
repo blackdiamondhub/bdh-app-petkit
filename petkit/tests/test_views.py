@@ -3,7 +3,7 @@
 import json
 import re
 from datetime import UTC, datetime, timedelta
-from unittest import mock
+from unittest import mock, skipUnless
 
 from bdh_sdk.testing import FakeAppliances, VendorDouble, install_fake_appliances
 from bdh_sdk.tools import ToolError
@@ -185,6 +185,16 @@ class CommandStatusTests(PageCase):
         self.assertEqual(table, {kind or "": text for kind, text in views.UNCONFIRMED.items()})
         self.assertEqual(table["feed"], "The feeder didn't report back. Check the bowl before feeding again.")
 
+    def test_the_page_carries_the_paused_line_meant_for_its_viewer(self):
+        for admin, expected in ((False, "Control is paused for now. Try again later."),
+                                (True, "Control is paused for maintenance.")):
+            with self.subTest(admin=admin):
+                self.admin = admin
+                page = Client().get(reverse("petkit_index")).content.decode()
+                line = json.loads(re.search(r'<script id="pk-paused" type="application/json">(.*?)</script>',
+                                            page, re.DOTALL).group(1))
+                self.assertEqual(line, expected)
+
     def test_unknown_and_unavailable(self):
         self.prime()
         self.assertEqual(Client().get(reverse("petkit_command_status", args=["nope"])).status_code, 404)
@@ -221,7 +231,7 @@ class ResultWordsTests(SimpleTestCase):
 
     def test_every_command_state_and_reason(self):
         tones = {"accepted": {"pending"}, "dispatched": {"pending"}, "observed": {"good"}, "timed_out": {"warn"},
-                 "refused": {"bad"}, "failed": {"bad", "neutral"}}
+                 "refused": {"bad"}, "failed": {"bad", "neutral"}, "confirmed": {"conf", "sent"}}
         count = 0
         for kind, state, reason, res in self.combos():
             for portions, ctx in ((None, {}), (2, CTX)):
@@ -317,6 +327,68 @@ class ResultWordsTests(SimpleTestCase):
                 with self.subTest(state=state, kind=kind):
                     other = views.result(_res(state), kind, 1, CTX)["text"]
                     self.assertNotEqual((other["words"], other["detail"]), (feed["words"], feed["detail"]))
+
+    # -- SDK 0.67 (plan-delta-h2 §13.7, P1) ------------------------------------------------------------
+
+    def say(self, kind, state, reason=None, final=False, admin=False):
+        text = views.words(kind, state, reason, 1, CTX, admin, final=final)
+        return text["tone"], text["words"], text["detail"]
+
+    def test_a_schedule_edit_petkit_confirmed_is_done_in_its_own_words(self):
+        # UX B4: an outlined green check ("conf", never the observed "good"), its head and second line.
+        self.assertEqual(self.say("pause", "confirmed"),
+                         ("conf", "Day paused", "No meals on Sunday. Confirmed by PetKit"))
+        self.assertEqual(self.say("resume", "confirmed"), ("conf", "Day resumed", "Confirmed by PetKit"))
+        self.assertEqual(self.say("meal_save", "confirmed"), ("conf", "Saved", "Confirmed by PetKit"))
+        self.assertEqual(self.say("meal_remove", "confirmed"), ("conf", "Removed", "Confirmed by PetKit"))
+        text = views.words("pause", "confirmed", None, 1, {}, False)
+        self.assertEqual(text["detail"], "No meals that day. Confirmed by PetKit")
+        for kind in views.KINDS[1:]:
+            with self.subTest(kind=kind):
+                self.assertTrue(self.say(kind, "confirmed")[2].endswith(views.CONFIRMED_BY))  # no period (UX r2)
+                self.assertNotEqual(self.say(kind, "confirmed")[0], self.say(kind, "observed")[0])
+
+    def test_fed_is_never_said_without_the_feeders_own_record(self):
+        """Only ``observed`` (the attempt-bound feed record) is "Fed": never confirmed or a final Sent."""
+        self.assertEqual(self.say("feed", "observed")[1], "Fed")
+        for state, final in (("confirmed", False), ("dispatched", True), ("dispatched", False), ("accepted", False)):
+            with self.subTest(state=state, final=final):
+                tone, words, _detail = self.say("feed", state, final=final)
+                self.assertNotEqual(words, "Fed")
+                self.assertNotEqual(tone, "good")
+        self.assertEqual(self.say("feed", "confirmed"), ("sent", "Sent", "Check the bowl to be sure."))
+
+    def test_a_final_sent_is_visibly_not_the_pending_sent(self):
+        for kind in (*views.KINDS, None):
+            with self.subTest(kind=kind):
+                final = self.say(kind, "dispatched", final=True)
+                pending = self.say(kind, "dispatched")
+                # UX B3: grey ⓘ "Sent" with where to look on the second line; only a feed names the bowl.
+                line = "Check the bowl to be sure." if kind == "feed" else (
+                    "Refresh to check." if kind is None else "Refresh the schedule to be sure.")
+                self.assertEqual(final, ("sent", "Sent", line))
+                self.assertEqual(pending, ("pending", "Sent", "Waiting for the feeder…"))
+                self.assertNotEqual(final[0], pending[0])  # the spinner is the pending tone's
+                self.assertNotIn("…", final[2])
+
+    @skipUnless(hasattr(views.ap, "Confirmed"), "SDK 0.67")
+    def test_result_passes_the_hubs_final_through(self):
+        from bdh_sdk import appliances as ap
+
+        res = ap.CommandResult.from_dict({"command_id": "c1", "state": "dispatched", "final": True})
+        out = views.result(res, "meal_save", None, CTX)
+        self.assertIs(out["final"], True)
+        self.assertEqual(out["text"]["words"], "Sent")
+        self.assertEqual(out["text"]["tone"], "sent")
+
+    def test_paused_reads_the_guest_safe_line_and_only_an_admin_hears_why(self):
+        guest, admin = "Control is paused for now. Try again later.", "Control is paused for maintenance."
+        for kind in (*views.KINDS, None):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.say(kind, "refused", "paused"), ("bad", "Not sent", guest))
+                self.assertEqual(self.say(kind, "refused", "paused", admin=True), ("bad", "Not sent", admin))
+        for word in ("hub", "maintenance", "rollback", "admin", "settings"):
+            self.assertNotIn(word, guest.lower())
 
 
 class TileVoiceSettingsTests(PageCase):

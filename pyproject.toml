@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bdh-app-petkit"
-version = "0.3.0b1"
+version = "0.3.0b2"
 description = "PetKit feeders for BlackDiamondHub, as a hub connector"
 readme = "README.md"
 requires-python = ">=3.11"

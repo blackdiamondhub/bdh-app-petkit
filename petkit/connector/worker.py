@@ -10,8 +10,15 @@ record is reported with ``command=cmd`` (the hub's "Fed"). No time window or
 amount is ever matched: a scheduled meal, a feed from the PetKit app or a
 late record never counts. Without a match the hub times the command out
 ("Not confirmed"). While a feed is pending the poll runs every 15 s.
+
+On SDK 0.67 every report carries ``sampled_at``: when this poll asked PetKit
+(before the answer, so never later than the values). The hub counts a feed
+record only when it was read at or after the feed's write permit, so a poll
+that began before the feed was sent never settles it; the feed waits for the
+next poll.
 """
 
+import inspect
 import logging
 import os
 import threading
@@ -47,7 +54,8 @@ def expect(device_id, cmd, record_id, key):
     """``execute`` sent ``cmd``, and PetKit answered with ``record_id``: watch the feed log for it."""
     with _pending_lock:
         _pending.setdefault(str(device_id), []).append(
-            {"cmd": cmd, "record_id": str(record_id), "key": key, "until": cmd.observe_by})
+            {"cmd": cmd, "record_id": str(record_id), "key": key, "until": cmd.observe_by,
+             "sent_at": time.time()})
     poke()
 
 
@@ -61,20 +69,35 @@ def pending():
         return {d: list(items) for d, items in _pending.items()}
 
 
-def _settle(device, key):
-    """Report each pending feed whose own record shows dispensed; the rest keep waiting."""
+#: SDK 0.67 reports carry when PetKit was read; only those can settle a command (S16.3).
+SAMPLED = "sampled_at" in inspect.signature(ap.report).parameters
+
+
+def _report(key, values, read_at, **kw):
+    """``ap.report`` with ``sampled_at`` = when this poll asked PetKit, on an SDK that takes it."""
+    if SAMPLED:
+        kw["sampled_at"] = read_at
+    return ap.report(key, values, **kw)
+
+
+def _settle(device, key, read_at):
+    """Report each pending feed whose own record shows dispensed; the rest keep waiting.
+
+    A read that began before the feed was sent waits for the next poll: its sample time is before the
+    hub's permit, so the hub wouldn't count it, and reporting it would drop the feed from the watch.
+    """
     waiting = pending().get(device["id"]) or []
     if not waiting:
         return
     by_id = {row.get("record_id"): row for row in device.get("history") or [] if row.get("record_id")}
     for item in waiting:
         row = by_id.get(item["record_id"])
-        if row is None or row.get("outcome") != "Dispensed" or item["key"] != key:
+        if row is None or row.get("outcome") != "Dispensed" or item["key"] != key or read_at < item["sent_at"]:
             continue
         values = reads.values(device)
         at = reads.domain.fed_at(row, reads.domain.zone_from(device.get("zone")))
         values.update(last_fed_at=at, last_fed_portions=row.get("portions"))
-        if ap.report(key, values, command=item["cmd"]):
+        if _report(key, values, read_at, command=item["cmd"]):
             with _pending_lock:
                 items = _pending.get(device["id"]) or []
                 if item in items:
@@ -101,6 +124,7 @@ def sync_once():
     if not all(current[:2]):
         snapshot.failure(account, reads.SIGNED_OUT, False)
         return []
+    read_at = time.time()  # asked now: the answer is no newer than this
     try:
         devices = cloud.bridge.call(cloud.read, current)
     except cloud.AuthenticationError as exc:
@@ -125,8 +149,8 @@ def sync_once():
         if not reg.connected:
             continue
         keys.append(reg.key)
-        _settle(device, reg.key)
-        ap.report(reg.key, reads.values(device))
+        _settle(device, reg.key, read_at)
+        _report(reg.key, reads.values(device), read_at)
         # Only the Fresh Element Solo's 1-5 portions are verified; every feeder says so.
         if _said.get((reg.key, "describe")) is None and ap.describe(reg.key, {"feed": {"max": 5}}, contract.ID):
             _said[(reg.key, "describe")] = True

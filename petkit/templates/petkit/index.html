@@ -10,6 +10,7 @@
       data-command-url="{% url 'petkit_command_status' 'ID' %}">
   <h1 class="visually-hidden">PetKit</h1>
   {{ unconfirmed|json_script:"pk-unconfirmed" }}
+  {{ paused|json_script:"pk-paused" }}
   <div class="pk-top"><span class="pk-muted" id="sync-label" role="status">Loading</span>
     <button class="pk-text-button" id="refresh" type="button">Refresh</button></div>
   <div class="pk-notice" id="notice" role="alert" hidden></div>

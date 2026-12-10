@@ -312,6 +312,14 @@ class CloudTests(SimpleTestCase):
             self.assertEqual(len(sent), 7)
         asyncio.run(run())
 
+    def test_only_a_json_success_acknowledges_a_plan_save(self):
+        self.assertTrue(cloud.plan_acknowledged((True, "success")))
+        self.assertTrue(cloud.plan_acknowledged((True, " Success ")))
+        for answer in (None, (False, "success"), (True, None), (True, True), (True, ""), (True, "f1"),
+                       (True, {"result": "success"}), (False, {"result": "success"}), ("yes", "success"), ()):
+            with self.subTest(answer=answer):
+                self.assertFalse(cloud.plan_acknowledged(answer))
+
     def test_transport_timeout_makes_exactly_one_http_attempt(self):
         session = SimpleNamespace(request=Mock(side_effect=TimeoutError("private-device-secret")))
         req = cloud.SingleAttemptRequest(base_url="https://unused.invalid", session=session, timezone="UTC")

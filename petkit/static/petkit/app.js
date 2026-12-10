@@ -55,8 +55,17 @@
   // A result shows under the control that sent it, on that tab: feeding on Today, schedule
   // changes and pauses at the top of the Schedule list.
   const SLOTS = { today: "result", schedule: "schedule-result" };
-  const ICONS = { good: "fa-circle-check", warn: "fa-triangle-exclamation", bad: "fa-circle-xmark",
-    neutral: "fa-circle-info" };
+  // good: the feeder's own reading (solid check); conf: PetKit's word for a change nothing reads back
+  // (outlined check, views.CONFIRMED_BY); sent: a final Sent (grey ⓘ).
+  const ICONS = { good: "fa-solid fa-circle-check", conf: "fa-regular fa-circle-check",
+    warn: "fa-solid fa-triangle-exclamation", bad: "fa-solid fa-circle-xmark", neutral: "fa-solid fa-circle-info",
+    sent: "fa-solid fa-circle-info" };
+  const CONFIRMED_BY = "Confirmed by PetKit";
+  // Phones leave the confirmation time off (UX B4); the wall and desktops show it.
+  const PHONE = window.matchMedia("(max-width: 600px)");
+  // A confirmed pause or resume shows on the page at once (UX B4): key -> {day: {paused, at}}. A read
+  // from PetKit newer than the confirmation replaces it.
+  const confirmedDays = {};
   // The hub's not-confirmed lines per command (views.UNCONFIRMED), for when the page words a
   // result itself: the sheet timed out, or the page stopped asking before a final answer.
   const UNCONFIRMED = JSON.parse(document.getElementById("pk-unconfirmed").textContent);
@@ -64,6 +73,13 @@
     detail: (UNCONFIRMED[kind] || UNCONFIRMED[""]).replace("{day}", ctx.day || "That day") });
   // How many times a command's status is asked for before the page stops and says Not confirmed.
   const POLL_TRIES = 120;
+  // Appliance control paused on the hub (P1): the sheet refused with code "paused". The line is the
+  // one the hub gives this person (views.PAUSED_GUEST / PAUSED_ADMIN). Feed then waits PAUSE_WAIT
+  // before it can be tried again; no hub read says when the pause ends.
+  const PAUSED = JSON.parse(document.getElementById("pk-paused").textContent);
+  const PAUSE_WAIT = 60000;
+  let pausedUntil = 0;
+  function pauseFeed() { pausedUntil = Date.now() + PAUSE_WAIT; setTimeout(rerender, PAUSE_WAIT + 50); }
   // The reason a result line already gives, per slot (offline, busy, too_soon, limit): the amber
   // line above the button doesn't say it again while that result shows.
   const shownCause = {};
@@ -122,7 +138,21 @@
     for (const slot of ["schedule", "today"]) {
       if (device && pending(slot) && held[slot] && held[slot].id === device.id) return held[slot];
     }
-    return device;
+    return withConfirmed(device);
+  }
+  // ``device`` with any confirmed pause or resume newer than its last read applied to its days.
+  function withConfirmed(device) {
+    const marks = device && confirmedDays[device.key];
+    const read = (latest && latest.updated_at) || 0;
+    const live = marks ? Object.keys(marks).filter((d) => marks[d].at >= read) : [];
+    if (!live.length) return device;
+    const out = JSON.parse(JSON.stringify(device));
+    live.forEach((d) => {
+      const paused = marks[d].paused;
+      out.plan_days.forEach((entry) => { if (entry.day === Number(d)) entry.paused = paused; });
+      out.schedule.forEach((meal) => { if (meal.day === Number(d)) meal.paused = paused; });
+    });
+    return out;
   }
   const connected = (device) => Boolean(device && device.hub === "connected" && device.key);
   const offline = (device) => Boolean(device && (device.online === false ||
@@ -152,6 +182,7 @@
     }
     if (noSheet || !hasSheet()) return { line: "Open PetKit from the home screen to feed." };
     if (asking) return { line: "" };
+    if (Date.now() < pausedUntil) return { line: PAUSED, cause: "paused" };
     if (offline(device)) return { line: "The feeder is offline.", cause: "offline" };
     const left = waitFor(device);
     if (left > COUNTDOWN) return { line: `Feeding limit reached. Try again at ${atText(left)}.`, cause: "limit" };
@@ -181,6 +212,9 @@
     const line = why && !(why.cause && why.cause === shownCause.today) ? why.line : "";
     $("feed-why-text").textContent = line;
     $("feed-why").hidden = !line;
+    // A pause is waiting, not a fault: the pause icon, the same amber.
+    $("feed-why").querySelector("i").className =
+      `fa-solid ${why && why.cause === "paused" ? "fa-circle-pause" : "fa-triangle-exclamation"}`;
     go.querySelector(".pk-go-label").textContent = `Feed ${portionsText(chosen)}`;
     const sub = go.querySelector(".pk-go-sub");
     sub.textContent = cupsFor(device, chosen) || "";
@@ -217,12 +251,17 @@
     box.dataset.tone = text.tone;
     if (text.tone === "pending") box.appendChild(node("span", "", "pk-spinner"));
     else if (ICONS[text.tone]) {
-      const icon = node("i", "", `fa-solid ${ICONS[text.tone]} pk-ricon`);
+      const icon = node("i", "", `${ICONS[text.tone]} pk-ricon`);
       icon.setAttribute("aria-hidden", "true");
       box.appendChild(icon);
     }
     box.appendChild(node("strong", text.words));
-    if (text.detail) box.appendChild(node("span", ` ${text.detail}`, "pk-detail"));
+    let detail = text.detail;
+    if (text.tone === "conf" && text.at && !PHONE.matches && detail && detail.includes(CONFIRMED_BY)) {
+      const when = hubTime(new Date(text.at * 1000), { hour: "numeric", minute: "2-digit" });
+      detail = detail.replace(CONFIRMED_BY, `${CONFIRMED_BY} · ${when}`);
+    }
+    if (detail) box.appendChild(node("span", ` ${detail}`, "pk-detail"));
     box.hidden = false;
     if (text.tone === "warn" || text.tone === "bad") {
       clearTimers[slot] = setTimeout(() => { showResult(slot, null); renderFeed(); }, CLEAR_AFTER);
@@ -244,12 +283,17 @@
       try {
         const res = await request(statusUrl(entry));
         const was = JSON.stringify(entry.text);
-        const text = { ...res.text, cause: causeOf(entry, res) };
+        const text = { ...res.text, cause: causeOf(entry, res), at: res.at };
         if (res.final && text.cause && entry.kind === "feed") await withTime(entry, text);
         entry.text = text;
         entry.final = res.final;
         entry.at = res.at || entry.at;
         if (res.state === "refused" && res.reason === "offline") offlineAt[entry.key] = (latest && latest.updated_at) || 0;
+        if (res.state === "refused" && res.reason === "paused") pauseFeed();
+        if (res.final && res.state === "confirmed" && (entry.kind === "pause" || entry.kind === "resume") && entry.day) {
+          confirmedDays[entry.key] = { ...confirmedDays[entry.key],
+            [entry.day]: { paused: entry.kind === "pause", at: res.at || now() } };
+        }
         if (latestIn(entry.slot) === entry && (entry.final || JSON.stringify(text) !== was)) showResult(entry.slot, text);
         if (entry.final) rerender();
         else renderRequests();
@@ -271,7 +315,7 @@
   // Which blocked reason a refusal gives (so the amber line doesn't repeat it).
   function causeOf(entry, res) {
     if (res.state !== "refused") return null;
-    if (res.reason === "offline" || res.reason === "busy") return res.reason;
+    if (res.reason === "offline" || res.reason === "busy" || res.reason === "paused") return res.reason;
     if (entry.kind !== "feed") return null;
     return { rate_limited: "too_soon", cap_reached: "limit" }[res.reason] || null;
   }
@@ -300,6 +344,13 @@
     }
     if (code === "rate_limited" && typeof error.retry_after === "number") {
       showResult(slot, { tone: "bad", words: "Not sent", ...retryText(kind, Math.ceil(error.retry_after)) });
+      return;
+    }
+    if (code === "paused") {
+      // Nothing was sent. Feed dims for a while (the amber line says why once this clears), then
+      // can be tried again.
+      pauseFeed();
+      showResult(slot, { tone: "bad", words: "Not sent", detail: PAUSED, cause: "paused" });
       return;
     }
     // Never the hub's own message: it can name reasons a guest shouldn't see.
