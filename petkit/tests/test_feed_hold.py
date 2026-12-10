@@ -1,99 +1,327 @@
-"""One-hold feed (plan-feed-one-hold §5, §7 P1-P3): ``petkit_feed`` has no screen confirm, so the page's
-Feed button is the SDK hold (``data-bdh-hold``, bar, 3 s) and one hold sends the feed with the admin's page
-ticket through ``views.feed``. Base ``feed`` keeps its screen confirm for everything else."""
+"""One-hold feed, Fallback B r3 (plan-feed-one-hold): ``petkit_feed`` has no screen confirm and no rate of its
+own. The guard is one feed in flight per feeder: the lock is taken at the send claim and held until the feed
+settles (its own dispensed record: Fed; a refusal or a POST that never started: not sent). An uncertain send
+keeps it until the command's observe window ends. Base ``feed`` keeps its sheet, its contract rate and the
+connector's two-minute floor, and shares the lock.
+
+Failing first: ``petkit_feed``, ``Gate.claim(hold_until=, gap=)``, ``Gate.settle`` and ``Gate.in_flight`` don't
+exist yet.
+"""
 
 import json
 import os
-import time
+import uuid
+from types import SimpleNamespace
 from unittest import mock, skipUnless
 
 from bdh_sdk import appliance_contracts as ac
-from bdh_sdk import appliances as ap
-from django.test import Client, tag
+from django.test import tag
 from django.urls import reverse
 
-from petkit.connector import contract
+from petkit.connector import cloud, contract, domain, worker, write
+from petkit.tests import contract_03
+from petkit.tests.test_connector import ConnectorCase, record
 from petkit.tests.test_views import KEY, PageCase
+from petkit.ui import views
 
+HOLD = "petkit_feed"
+
+
+# -- the contract -------------------------------------------------------------------------------------------
 
 class ContractTests(PageCase):
-    """P1: the replacement control, and base feed untouched."""
+    def ctl(self):
+        return contract.PETKIT_FEEDER.controls[HOLD]
 
-    def test_petkit_feed_has_no_screen_confirm_and_no_guests(self):
-        ctl = contract.PETKIT_FEEDER.controls["petkit_feed"]
-        self.assertEqual((ctl.type, ctl.kind, ctl.unit, ctl.min, ctl.max), ("int", "action", "portions", 1, 5))
+    def test_petkit_feed_is_base_feed_without_the_sheet_and_without_guests(self):
+        base = ac.BASE["pet_feeder/1"].controls["feed"]
+        ctl = self.ctl()
+        self.assertEqual((ctl.type, ctl.kind, ctl.unit, ctl.min), ("int", "action", "portions", 1))
         self.assertIsNone(ctl.confirm)
         self.assertFalse(ctl.guest)
-        self.assertEqual(ctl.observe, ac.BASE["pet_feeder/1"].controls["feed"].observe)
+        self.assertEqual(ctl.observe, base.observe)
 
-    def test_its_budget_is_portions_pooled_with_feed(self):
-        rate = contract.PETKIT_FEEDER.controls["petkit_feed"].rate
-        self.assertEqual(rate, {"min_interval_s": 120, "cap": "6/h", "amount_cap": ["6/h", "12/d"], "pool": "feed"})
+    def test_petkit_feed_has_no_rate_of_its_own(self):
+        # Stefan: no artificial limits; the in-flight lock is the guard. No gap, no hourly cap.
+        self.assertEqual(self.ctl().rate, {})
+        self.assertNotIn("rate", self.ctl().to_dict())
 
-    def test_base_feed_still_needs_the_hubs_sheet(self):
-        merged = ac.effective(contract.PETKIT_FEEDER, ac.BASE["pet_feeder/1"])
-        self.assertEqual(merged.controls["feed"].confirm, "screen")
-        self.assertEqual(set(merged.controls), {"feed", "petkit_feed", "petkit_schedule_edit"})
+    def test_its_portions_match_what_base_feed_allows_this_feeder(self):
+        # Parity, so the two can't drift: the page's choices, and the max the worker describes for feed
+        # (worker.py: ap.describe(key, {"feed": {"max": N}})).
+        import ast
+        import inspect
 
-    def test_it_is_one_new_control_for_the_admin_to_approve(self):
-        old = ac.Contract.from_dict({**contract.PETKIT_FEEDER.to_dict(),
-                                     "controls": {k: v.to_dict() for k, v in contract.PETKIT_FEEDER.controls.items()
-                                                  if k != "petkit_feed"}})
-        self.assertEqual(ac.authority_changes(old, contract.PETKIT_FEEDER), ["new control petkit_feed"])
+        self.assertEqual(self.ctl().max, max(domain.FEED_CHOICES))
+        described = [ast.literal_eval(n.args[1]) for n in ast.walk(ast.parse(inspect.getsource(worker)))
+                     if isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "describe"]
+        self.assertEqual(described, [{"feed": {"max": self.ctl().max}}])
 
+    def test_base_feed_and_the_schedule_edit_are_untouched(self):
+        old = ac.effective(contract_03.PETKIT_FEEDER, ac.BASE["pet_feeder/1"])
+        new = ac.effective(contract.PETKIT_FEEDER, ac.BASE["pet_feeder/1"])
+        for name in ("feed", "petkit_schedule_edit"):
+            with self.subTest(control=name):
+                self.assertEqual(new.controls[name].to_dict(), old.controls[name].to_dict())
+        self.assertEqual(new.controls["feed"].confirm, "screen")
+        self.assertEqual(contract.PETKIT_FEEDER.rate, contract_03.PETKIT_FEEDER.rate)
+
+    def test_against_0_3_0b2_it_is_one_new_control_for_the_admin_to_approve(self):
+        self.assertEqual(ac.authority_changes(contract_03.PETKIT_FEEDER, contract.PETKIT_FEEDER),
+                         [f"new control {HOLD}"])
+
+
+# -- the in-flight lock (gate unit) -------------------------------------------------------------------------
+
+class LockTests(ConnectorCase):
+    """``Gate.claim(device, hold_until=, gap=)``: one claim in flight per feeder, held until ``settle`` or
+    ``hold_until``; ``gap`` (base feed only) is the old cooldown."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock[0] = 50_000.0
+
+    def claim(self, gap=0, hold=180):
+        return self.gate.claim("123", hold_until=self.clock[0] + hold, gap=gap)
+
+    def test_a_held_lock_refuses_a_second_claim(self):
+        self.assertIsNotNone(self.claim())
+        self.assertTrue(self.gate.in_flight("123"))
+        self.assertIsNone(self.claim())
+
+    def test_settle_frees_it_at_once(self):
+        first = self.claim()
+        self.gate.settle("123", first)
+        self.assertFalse(self.gate.in_flight("123"))
+        self.assertIsNotNone(self.claim())  # no gap for petkit_feed
+
+    def test_a_lock_past_its_hold_until_is_free(self):
+        self.claim(hold=180)
+        self.clock[0] += 179
+        self.assertIsNone(self.claim())
+        self.clock[0] += 2
+        self.assertIsNotNone(self.claim())
+
+    def test_a_stale_settle_or_release_never_frees_a_newer_claim(self):
+        old = self.claim(hold=10)
+        self.clock[0] += 11
+        new = self.claim()
+        self.assertIsNotNone(new)
+        self.gate.settle("123", old)
+        self.gate.release("123", old)
+        self.assertTrue(self.gate.in_flight("123"))
+        self.assertIsNone(self.claim())
+
+    def test_the_lock_survives_a_restart(self):
+        from petkit.connector import gate as gate_mod
+
+        self.claim()
+        again = gate_mod.Gate(self.gate.path, clock=lambda: self.clock[0])
+        self.assertTrue(again.in_flight("123"))
+        self.assertIsNone(again.claim("123", hold_until=self.clock[0] + 180, gap=0))
+
+    def test_the_gap_applies_only_when_asked(self):
+        self.gate.settle("123", self.claim())
+        self.clock[0] += 30
+        self.assertIsNone(self.claim(gap=120))  # base feed: still within its two minutes
+        self.assertIsNotNone(self.claim(gap=0))  # petkit_feed: free once settled
+
+
+# -- the executor, through the fake hub's page ticket --------------------------------------------------------
+
+class HoldFeedTests(ConnectorCase):
+    """``petkit_feed`` takes ``feed``'s whole executor path (account, device, preflight, one POST, record
+    correlation), with the lock instead of the cooldown."""
+
+    def setUp(self):
+        super().setUp()
+        self.gate.clock = self.hub.now  # observe_by and the lock on one clock
+        self.connect()
+
+    def hold(self, portions=1, principal="admin"):
+        rid = uuid.uuid4().hex
+        t = self.hub.ticket(self.key, HOLD, portions, principal=principal, request_id=rid)
+        payload = {"key": self.key, "control": HOLD, "value": portions, "ticket": t, "request_id": rid}
+        if getattr(t, "vid", None) is not None:
+            payload["vid"] = t.vid
+        return self.hub._op_command(payload)
+
+    def test_one_hold_is_one_write_and_fed_only_on_its_own_record(self):
+        res = self.hold(3)
+        self.assertEqual(self.state(res), ("dispatched", None))
+        self.assertEqual(self.cloud.feeds, [("123", 30)])
+        self.assertEqual(self.hub.writes_permitted(res["command_id"]), 1)
+        self.assertTrue(self.gate.in_flight("123"))
+        worker.sync_once()
+        self.assertEqual(self.state(res), ("observed", None))
+        self.assertFalse(self.gate.in_flight("123"))  # Fed: ready again at once
+
+    def test_after_fed_the_next_hold_goes_straight_through(self):
+        self.hold(1)
+        worker.sync_once()
+        again = self.hold(1)
+        self.assertEqual(self.state(again), ("dispatched", None))
+        self.assertEqual(len(self.vendor.writes), 2)
+
+    def test_a_second_hold_while_one_is_in_flight_is_refused_with_no_write(self):
+        self.cloud.dispense = False  # the feeder hasn't logged it yet
+        first = self.hold(1)
+        self.assertEqual(self.state(first), ("dispatched", None))
+        worker.sync_once()
+        second = self.hold(1)
+        self.assertEqual(self.state(second), ("refused", "busy"))
+        self.assertEqual(len(self.vendor.writes), 1)
+
+    def test_an_uncertain_send_holds_the_lock_until_the_observe_window_ends(self):
+        self.cloud.fail_feed = TimeoutError()
+        self.harness.strict = False
+        first = self.hold(1)
+        self.assertNotIn(self.state(first)[0], ("refused", "observed"))
+        self.cloud.fail_feed = None
+        self.hub.advance(170)  # inside base feed's 180 s observe window
+        self.assertEqual(self.state(self.hold(1)), ("refused", "busy"))
+        self.assertEqual(len(self.vendor.writes), 1)
+        self.hub.advance(15)  # the window is over: the page shows Not confirmed; a new hold may go
+        self.assertEqual(self.state(self.hold(1)), ("dispatched", None))
+        self.assertEqual(len(self.vendor.writes), 2)
+
+    def test_an_error_answer_after_the_post_started_holds_the_lock_too(self):
+        # Conservative until the reviewer rules: a vendor error JSON after the POST may still have fed.
+        self.cloud.fail_feed = cloud.CloudError("PetKit said no")
+        self.harness.strict = False
+        self.hold(1)
+        self.cloud.fail_feed = None
+        self.assertTrue(self.gate.in_flight("123"))
+        self.assertEqual(self.state(self.hold(1)), ("refused", "busy"))
+        self.assertEqual(len(self.vendor.writes), 1)
+
+    def test_no_record_id_is_never_fed_and_holds_until_the_window_ends(self):
+        self.cloud.feed_answer = None
+        res = self.hold(1)
+        worker.sync_once()
+        self.assertEqual(self.state(res), ("dispatched", None))
+        self.assertTrue(self.gate.in_flight("123"))
+        self.hub.advance(185)
+        self.assertFalse(self.gate.in_flight("123"))
+
+    def test_a_feeder_that_cant_feed_refuses_without_writing_or_holding(self):
+        for state, model, reason in (({"pim": 0}, "d4", "offline"), ({"feeding": 1}, "d4", "busy"),
+                                     ({"errorCode": "E7", "errorMsg": "jam"}, "d4", "device_refused"),
+                                     ({}, "d3", "device_refused")):
+            with self.subTest(reason=reason, model=model):
+                self.cloud.state, self.cloud.model = state, model
+                self.assertEqual(self.state(self.hold(1)), ("refused", reason))
+                self.assertEqual(self.vendor.writes, [])
+                self.assertFalse(self.gate.in_flight("123"))
+
+    def test_a_refused_permit_sends_nothing_and_frees_the_lock(self):
+        self.hub.on_preflight = lambda payload: self.hub.bump_epoch(self.key)
+        self.assertEqual(self.state(self.hold(1)), ("refused", "authority_changed"))
+        self.assertEqual(self.vendor.writes, [])
+        self.assertFalse(self.gate.in_flight("123"))
+
+    def test_the_lock_is_shared_with_base_feed_both_ways(self):
+        self.cloud.dispense = False
+        self.hold(1)
+        self.hub.advance(130)  # past base feed's own hub interval, still inside the observe window
+        self.assertEqual(self.state(self.feed(1)), ("refused", "busy"))
+        self.hub.advance(60)  # the hold's window is over
+        self.assertEqual(self.state(self.feed(1)), ("dispatched", None))
+        self.assertEqual(self.state(self.hold(1)), ("refused", "busy"))  # base feed in flight now
+        self.assertEqual(len(self.vendor.writes), 2)
+
+    def test_base_feed_keeps_its_two_minute_floor_after_a_hold(self):
+        self.hold(1)
+        worker.sync_once()  # Fed: the lock is free
+        self.hub.advance(30)
+        self.assertEqual(self.state(self.feed(1)), ("refused", "busy"))
+        self.assertEqual(self.state(self.hold(1)), ("dispatched", None))  # the hold has no floor
+
+    def test_values_outside_1_to_5_are_refused_before_any_read(self):
+        reads_before = self.vendor.reads
+        for bad in (0, 6, "1", True, 1.0):
+            with self.subTest(value=bad):
+                answer = write.execute(SimpleNamespace(local_id=self.local_id, key=self.key),
+                                       SimpleNamespace(control=HOLD, value=bad))
+                self.assertEqual(answer.reason, "invalid_value")
+        self.assertEqual(self.vendor.reads, reads_before)
+
+    def test_a_guest_never_feeds_by_hold_even_on_a_shared_feeder(self):
+        self.share_feed()
+        res = self.hold(1, principal="guest")
+        self.assertEqual(res["state"], "refused")
+        self.assertEqual(self.vendor.writes, [])
+        self.assertFalse(self.gate.in_flight("123"))
+
+    def test_a_feed_from_elsewhere_never_settles_the_hold(self):
+        self.cloud.dispense = False
+        res = self.hold(1)
+        self.cloud.records.append(record("elsewhere", 30100, 10))
+        worker.sync_once()
+        self.assertEqual(self.state(res), ("dispatched", None))
+        self.assertTrue(self.gate.in_flight("123"))
+
+
+# -- the page's state and words --------------------------------------------------------------------------------
 
 class FeedViewTests(PageCase):
-    """P2: ``views.feed`` sends ``petkit_feed`` with the page's ticket and its visitor id."""
+    """``views.feed``: the page's hold sends ``petkit_feed`` with the shell's page ticket; nothing else does."""
 
     def post(self, portions, ticket=None, request_id="r1"):
+        from django.test import Client
+
         body = {"key": KEY, "portions": portions, "request_id": request_id}
         if ticket is not None:
             body["bdh_ticket"] = str(ticket)
         return Client().post(reverse("petkit_feed"), body, content_type="application/json")
 
-    def test_the_admins_ticket_feeds_once(self):
+    def test_the_admins_ticket_feeds_once_by_page(self):
         self.prime()
-        t = self.hub.ticket(KEY, "petkit_feed", 2, request_id="r1")
-        r = self.post(2, t)
+        r = self.post(2, self.hub.ticket(KEY, HOLD, 2, request_id="r1"))
         self.assertEqual(r.status_code, 200, r.content)
-        self.assertEqual(r.json()["state"], "accepted")
         (rec,) = self.hub.commands.values()
-        self.assertEqual((rec["control"], rec["value"], rec["via"], rec["confirmation"]), ("petkit_feed", 2, "page", None))
+        self.assertEqual((rec["control"], rec["value"], rec["via"]), (HOLD, 2, "page"))
 
     def test_no_ticket_sends_nothing(self):
         self.prime()
-        r = self.post(1)
-        self.assertEqual(r.json()["reason"], "needs_ticket")
+        self.assertEqual(self.post(1).json()["reason"], "needs_ticket")
         self.assertEqual(self.hub.commands, {})
 
-    def test_a_guests_ticket_is_not_sent(self):
+    def test_portions_outside_1_to_5_never_reach_the_hub(self):
         self.prime()
-        self.admin = False
-        t = self.hub.ticket(KEY, "petkit_feed", 1, principal="guest", request_id="r1")
-        r = self.post(1, t)
-        self.assertEqual((r.json()["state"], r.json()["reason"]), ("refused", "guest_not_allowed"))
-        self.assertEqual(r.json()["text"]["words"], "Not sent")
-
-    def test_portions_outside_the_choices_are_refused_before_the_hub(self):
-        self.prime()
-        for bad in (0, 6, "2", None):
+        for bad in (0, 6, "2", None, True):
             with self.subTest(portions=bad):
-                self.assertEqual(self.post(bad, self.hub.ticket(KEY, "petkit_feed", 1)).status_code, 400)
+                self.assertEqual(self.post(bad, self.hub.ticket(KEY, HOLD, 1)).status_code, 400)
         self.assertEqual(self.hub.commands, {})
 
-    def test_state_says_the_hold_is_the_way_to_feed(self):
+
+class HoldStateTests(PageCase):
+    def test_state_names_the_hold_and_says_when_a_feed_is_in_flight(self):
         self.prime()
         device = self.state()["feeders"][0]
-        self.assertEqual(device["feed"]["control"], "petkit_feed")
+        self.assertEqual(device["feed"]["control"], HOLD)
+        self.assertIn("in_flight", device)
+        self.assertEqual([c["portions"] for c in device["feed"]["choices"]], [1, 2, 3, 4, 5])
 
-    def test_a_feeder_whose_contract_lacks_the_hold_keeps_the_sheet(self):
+    def test_no_next_feed_countdown_for_the_hold(self):
         self.prime()
-        with mock.patch.object(ap.client, "contract", lambda key: ac.BASE["pet_feeder/1"], create=True):
+        with mock.patch.object(views.ap.client, "next_allowed", side_effect=AssertionError("asked")):
             device = self.state()["feeders"][0]
-        self.assertEqual(device["feed"]["control"], "feed")
+        self.assertIsNone(device.get("next_feed_at"))
+
+    def test_the_in_flight_words_are_ux_s(self):
+        self.assertEqual(views.words("feed", "accepted", None)["words"], "Sending")
+        sent = views.words("feed", "dispatched", None)
+        self.assertEqual((sent["words"], sent["detail"]), ("Sent", "Waiting for the feeder"))
+        fed = views.words("feed", "observed", None, portions=3)
+        self.assertEqual((fed["tone"], fed["words"], fed["detail"]), ("good", "Fed", "3 portions"))
+        unknown = views.words("feed", "timed_out", None)
+        self.assertEqual((unknown["tone"], unknown["words"], unknown["detail"]),
+                         ("warn", "Not confirmed", "Check the bowl"))
 
 
-# Stand in for the hub shell: embedded, with a ticket source that records each request.
+# -- the page (browser) ----------------------------------------------------------------------------------------
+
 SHELL = """() => {
   window.__tickets = []; window.__asked = [];
   Object.defineProperty(window.bdh, "embedded", { value: true, configurable: true });
@@ -102,9 +330,6 @@ SHELL = """() => {
   document.getElementById("refresh").click();
 }"""
 
-
-# The browser harness (Playwright) is only in the browser image. Import the module so its
-# BrowserTests isn't collected here a second time.
 try:
     from petkit.tests import test_ui as _ui
 except ImportError:  # pragma: no cover
@@ -114,25 +339,32 @@ if _ui is not None:
     @tag("browser")
     @skipUnless(os.environ.get("PETKIT_BROWSER_TESTS") == "1", "Run in the browser test image.")
     class HoldBrowserTests(_ui.BrowserTests):
-        """P3: the hold on the page (UX turn 53)."""
+        """UX turn 53 and the in-flight words: one hold, no sheet, locked while in flight, ready at once."""
 
-        def open(self, shell=False, tab=None):
+        def open(self, shell=False):
             self.page.goto(f'{self.live_server_url}{reverse("petkit_index")}')
             self.page.wait_for_function("document.getElementById('sync-label').textContent !== 'Loading'")
             if shell:
                 self.page.evaluate(SHELL)
             self.page.wait_for_timeout(300)
 
-        def posts(self):
-            sent = []
-            feed = reverse("petkit_feed")
+        def posts(self, then=("dispatched", "observed")):
+            sent, feed, status = [], reverse("petkit_feed"), "/command/"
+            states = list(then)
 
-            def handle(route):
+            def on_feed(route):
                 sent.append(json.loads(route.request.post_data or "{}"))
                 route.fulfill(status=200, content_type="application/json",
-                              body=json.dumps({"command_id": "c1", "state": "accepted", "reason": None,
-                                               "final": False, "text": {"words": "Sending…"}}))
-            self.page.route(lambda url: feed in url, handle)
+                              body=json.dumps({"command_id": "c1", "state": "accepted", "final": False,
+                                               "text": {"tone": "pending", "words": "Sending", "detail": ""}}))
+
+            def on_status(route):
+                state = states.pop(0) if states else then[-1]
+                route.fulfill(status=200, content_type="application/json",
+                              body=json.dumps({"command_id": "c1", "state": state, "final": state != "dispatched",
+                                               "text": views.words("feed", state, None, portions=1)}))
+            self.page.route(lambda url: feed in url, on_feed)
+            self.page.route(lambda url: status in url, on_status)
             return sent
 
         def hold(self, ms):
@@ -147,23 +379,24 @@ if _ui is not None:
             self.rewrite(self.ready())
             self.open(shell=True)
             go = self.page.locator("#feed-go")
-            self.assertEqual(go.get_attribute("data-hold-variant"), "bar")
-            self.assertEqual(go.get_attribute("data-hold-ms"), "3000")
             self.assertIsNotNone(go.get_attribute("data-bdh-hold"))
+            self.assertEqual((go.get_attribute("data-hold-variant"), go.get_attribute("data-hold-ms")),
+                             ("bar", "3000"))
             self.assertEqual(self.label(), "Feed 1 portion")
 
-        def test_one_full_hold_sends_one_feed_and_no_sheet(self):
+        def test_one_full_hold_sends_one_feed_and_no_sheet_then_is_ready_at_once(self):
             self.prime()
             self.rewrite(self.ready())
             sent = self.posts()
             self.open(shell=True)
             self.hold(3300)
             self.page.wait_for_function("window.__tickets.length === 1")
-            self.page.wait_for_timeout(300)
             self.assertEqual(len(sent), 1)
             self.assertEqual((sent[0]["key"], sent[0]["portions"], sent[0]["bdh_ticket"]), (KEY, 1, "t-1"))
             self.assertEqual(self.page.evaluate("window.__asked"), [])
-            self.assertEqual(self.page.locator("#feed-go").get_attribute("data-hold"), "pending")
+            self.assertTrue(self.page.locator("#feed-go").is_disabled())  # locked while in flight
+            self.page.wait_for_function("document.body.innerText.includes('Fed')", timeout=10_000)
+            self.assertFalse(self.page.locator("#feed-go").is_disabled())  # no countdown after Fed
 
         def test_letting_go_early_sends_nothing(self):
             self.prime()
@@ -174,10 +407,34 @@ if _ui is not None:
             self.page.wait_for_timeout(2500)
             self.assertEqual((sent, self.page.evaluate("window.__tickets")), ([], []))
 
+        def test_an_unknown_result_is_amber_not_confirmed(self):
+            self.prime()
+            self.rewrite(self.ready())
+            self.posts(then=("dispatched", "timed_out"))
+            self.open(shell=True)
+            self.hold(3300)
+            self.page.wait_for_function("document.body.innerText.includes('Not confirmed')", timeout=10_000)
+            self.assertIn("Check the bowl", self.page.inner_text("body"))
+            self.assertFalse(self.page.locator("#feed-go").is_disabled())
+
+        def test_a_feed_in_flight_at_page_load_locks_the_button(self):
+            self.prime()
+
+            def change(body):
+                self.ready()(body)
+                for device in body["feeders"]:
+                    device["in_flight"] = True
+            self.rewrite(change)
+            sent = self.posts()
+            self.open(shell=True)
+            self.assertTrue(self.page.locator("#feed-go").is_disabled())
+            self.hold(3300)
+            self.assertEqual(sent, [])
+
         def test_a_guest_doesnt_see_feed_now(self):
             self.prime()
             self.open(shell=True)
-            self.assertTrue(self.page.locator("section.pk-feed").is_visible())  # negative control: the admin does
+            self.assertTrue(self.page.locator("section.pk-feed").is_visible())  # negative control
             self.admin = False
             self.open(shell=True)
             self.assertFalse(self.page.locator("section.pk-feed").is_visible())
@@ -188,22 +445,5 @@ if _ui is not None:
             self.assertEqual(self.why(), "Open on the hub to feed")
             self.assertFalse(self.page.locator("#feed-go").is_visible())
 
-        def test_a_cooldown_disables_the_hold_with_a_countdown(self):
-            self.prime()
-            soon = time.time() + 90
-
-            def change(body):
-                self.ready()(body)
-                for device in body["feeders"]:
-                    device["next_feed_at"] = soon
-            self.rewrite(change)
-            sent = self.posts()
-            self.open(shell=True)
-            self.assertTrue(self.page.locator("#feed-go").is_disabled())
-            self.assertRegex(self.why(), r"^Next feed in 1:[23]\d\.$")
-            self.hold(3300)
-            self.assertEqual(sent, [])
-
-    # Only this class's own cases: BrowserTests' are run once, in test_ui.
     for _name in [n for n in dir(_ui.BrowserTests) if n.startswith("test_") and n not in HoldBrowserTests.__dict__]:
         setattr(HoldBrowserTests, _name, None)
