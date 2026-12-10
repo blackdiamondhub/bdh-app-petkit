@@ -585,9 +585,9 @@ class BrowserTests(StaticLiveServerTestCase):
                 self.page.wait_for_function("document.getElementById('schedule-result').dataset.tone === 'conf'")
                 line = self.line("#schedule-result")
                 if width > 600:
-                    self.assertRegex(line, r"^Day paused No meals on Sunday\. Confirmed by PetKit · \d{1,2}:\d\d( [AP]M)?\.$")
+                    self.assertRegex(line, r"^Day paused No meals on Sunday\. Confirmed by PetKit · \d{1,2}:\d\d( [AP]M)?$")
                 else:
-                    self.assertEqual(line, "Day paused No meals on Sunday. Confirmed by PetKit.")
+                    self.assertEqual(line, "Day paused No meals on Sunday. Confirmed by PetKit")
                 # The outlined check, never the observed solid one.
                 self.assertEqual(self.page.locator("#schedule-result .fa-regular.fa-circle-check").count(), 1)
                 self.assertEqual(self.page.locator("#schedule-result .fa-solid").count(), 0)
@@ -604,7 +604,7 @@ class BrowserTests(StaticLiveServerTestCase):
                 self.states["cmd-2"] = ("confirmed", None)
                 self.shows("#schedule-result", "Day resumed")
                 line = self.line("#schedule-result")
-                self.assertTrue(line.startswith("Day resumed Confirmed by PetKit"), line)
+                self.assertRegex(line, r"^Day resumed Confirmed by PetKit( · \d{1,2}:\d\d( [AP]M)?)?$")
                 self.assertEqual("·" in line, width > 600)
                 self.page.wait_for_function("document.getElementById('pause-day').textContent === 'Pause day'")
                 self.assertEqual(self.paused_shown()["dimmed"], 0)
@@ -630,14 +630,14 @@ class BrowserTests(StaticLiveServerTestCase):
         self.page.locator(".pk-meal-row").first.get_by_role("button", name="Remove").click()
         self.states["cmd-1"] = ("confirmed", None)
         self.page.wait_for_function("document.getElementById('schedule-result').dataset.tone === 'conf'")
-        self.assertRegex(self.line("#schedule-result"), r"^Removed Confirmed by PetKit · .+\.$")
+        self.assertRegex(self.line("#schedule-result"), r"^Removed Confirmed by PetKit · \d{1,2}:\d\d( [AP]M)?$")
         self.page.wait_for_function("!document.getElementById('add-meal').disabled")
         self.page.click("#add-meal")
         self.page.click("#meal-form button[type=submit]")
         self.shows("#schedule-result", "Saving…")
         self.states["cmd-2"] = ("confirmed", None)
         self.shows("#schedule-result", "Saved")
-        self.assertRegex(self.line("#schedule-result"), r"^Saved Confirmed by PetKit · .+\.$")
+        self.assertRegex(self.line("#schedule-result"), r"^Saved Confirmed by PetKit · \d{1,2}:\d\d( [AP]M)?$")
         self.shot("admin-schedule-save-confirmed-1920")
 
     def test_when_the_page_stops_asking_it_says_not_confirmed_gives_the_controls_back_and_sends_nothing(self):

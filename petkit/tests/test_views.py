@@ -337,15 +337,15 @@ class ResultWordsTests(SimpleTestCase):
     def test_a_schedule_edit_petkit_confirmed_is_done_in_its_own_words(self):
         # UX B4: an outlined green check ("conf", never the observed "good"), its head and second line.
         self.assertEqual(self.say("pause", "confirmed"),
-                         ("conf", "Day paused", "No meals on Sunday. Confirmed by PetKit."))
-        self.assertEqual(self.say("resume", "confirmed"), ("conf", "Day resumed", "Confirmed by PetKit."))
-        self.assertEqual(self.say("meal_save", "confirmed"), ("conf", "Saved", "Confirmed by PetKit."))
-        self.assertEqual(self.say("meal_remove", "confirmed"), ("conf", "Removed", "Confirmed by PetKit."))
+                         ("conf", "Day paused", "No meals on Sunday. Confirmed by PetKit"))
+        self.assertEqual(self.say("resume", "confirmed"), ("conf", "Day resumed", "Confirmed by PetKit"))
+        self.assertEqual(self.say("meal_save", "confirmed"), ("conf", "Saved", "Confirmed by PetKit"))
+        self.assertEqual(self.say("meal_remove", "confirmed"), ("conf", "Removed", "Confirmed by PetKit"))
         text = views.words("pause", "confirmed", None, 1, {}, False)
-        self.assertEqual(text["detail"], "No meals that day. Confirmed by PetKit.")
+        self.assertEqual(text["detail"], "No meals that day. Confirmed by PetKit")
         for kind in views.KINDS[1:]:
             with self.subTest(kind=kind):
-                self.assertTrue(self.say(kind, "confirmed")[2].endswith(views.CONFIRMED_BY + "."))
+                self.assertTrue(self.say(kind, "confirmed")[2].endswith(views.CONFIRMED_BY))  # no period (UX r2)
                 self.assertNotEqual(self.say(kind, "confirmed")[0], self.say(kind, "observed")[0])
 
     def test_fed_is_never_said_without_the_feeders_own_record(self):

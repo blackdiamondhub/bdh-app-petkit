@@ -156,8 +156,8 @@ def _seen(kind, portions, ctx):
 
 def _confirmed(kind, ctx):
     if kind == "pause":
-        return f"{_seen(kind, None, ctx)} {CONFIRMED_BY}."
-    return f"{CONFIRMED_BY}."
+        return f"{_seen(kind, None, ctx)} {CONFIRMED_BY}"
+    return CONFIRMED_BY  # no period: a time follows it on the wall (UX)
 
 
 def _not_sent(kind, reason, admin):
