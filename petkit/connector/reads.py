@@ -94,6 +94,14 @@ def feed_defaults(device_id):
     return {"last_portions": last if last in domain.FEED_CHOICES else 1, "cooldown_seconds": left}
 
 
+def in_flight(device_id):
+    """True while a feed to this feeder hasn't settled (the page's Feed waits); False when unknown."""
+    try:
+        return gate.gate.in_flight(device_id)
+    except gate.GateError:
+        return False
+
+
 def refresh(timeout):
     """Wait up to ``timeout`` seconds for a poll when the status is out of date (the app may have just woken)."""
     from . import worker

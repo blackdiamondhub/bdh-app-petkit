@@ -127,6 +127,55 @@ class LockTests(ConnectorCase):
         self.assertIsNotNone(self.claim(gap=0))  # petkit_feed: free once settled
 
 
+class CutoverTests(ConnectorCase):
+    """Reviewer HIGH 1: a 0.3.0b2 store's last attempt becomes a held lock for the observe window, counted
+    from that attempt, once, on first start of the new gate. The store is written by the real 0.3.0b2 gate."""
+
+    def legacy(self, at):
+        import tempfile
+
+        from petkit.tests import gate_03
+
+        path = os.path.join(tempfile.mkdtemp(prefix="petkit-legacy-"), "gate.sqlite3")
+        now = [at - 1000]  # the 0.3 store starts its own two-minute floor at creation
+        old = gate_03.Gate(path, clock=lambda: now[0])
+        old.left("init")
+        now[0] = at
+        self.assertIsNotNone(old.claim("123"))
+        return path
+
+    def new(self, path, at):
+        from petkit.connector import gate as gate_mod
+
+        return gate_mod.Gate(path, clock=lambda: at)
+
+    def test_a_recent_legacy_attempt_is_held_for_the_window_from_that_attempt(self):
+        from petkit.connector import gate as gate_mod
+
+        path = self.legacy(1000.0)
+        g = self.new(path, 1010.0)
+        self.assertTrue(g.in_flight("123"))
+        self.assertIsNone(g.claim("123", hold_until=1200.0, gap=0))
+        later = self.new(path, 1000.0 + gate_mod.LEGACY_HOLD + 1)
+        self.assertFalse(later.in_flight("123"))
+        self.assertIsNotNone(later.claim("123", hold_until=2000.0, gap=0))
+
+    def test_an_old_legacy_attempt_is_not_locked(self):
+        from petkit.connector import gate as gate_mod
+
+        path = self.legacy(1000.0)
+        self.assertFalse(self.new(path, 1000.0 + gate_mod.LEGACY_HOLD + 5).in_flight("123"))
+
+    def test_the_migration_runs_once(self):
+        path = self.legacy(1000.0)
+        self.assertTrue(self.new(path, 1010.0).in_flight("123"))
+        # A settled hold feed after the cutover isn't re-locked from its last_attempt by a second open.
+        g2 = self.new(path, 1300.0)
+        claim = g2.claim("123", hold_until=1500.0, gap=0)
+        g2.settle("123", claim)
+        self.assertFalse(self.new(path, 1301.0).in_flight("123"))
+
+
 # -- the executor, through the fake hub's page ticket --------------------------------------------------------
 
 class HoldFeedTests(ConnectorCase):
@@ -178,10 +227,10 @@ class HoldFeedTests(ConnectorCase):
         first = self.hold(1)
         self.assertNotIn(self.state(first)[0], ("refused", "observed"))
         self.cloud.fail_feed = None
-        self.hub.advance(170)  # inside base feed's 180 s observe window
+        self.hub.advance(170)  # inside the observe window (send_by + base feed's 180 s)
         self.assertEqual(self.state(self.hold(1)), ("refused", "busy"))
         self.assertEqual(len(self.vendor.writes), 1)
-        self.hub.advance(15)  # the window is over: the page shows Not confirmed; a new hold may go
+        self.hub.advance(60)  # past observe_by: the page shows Not confirmed; a new hold may go
         self.assertEqual(self.state(self.hold(1)), ("dispatched", None))
         self.assertEqual(len(self.vendor.writes), 2)
 
@@ -201,7 +250,7 @@ class HoldFeedTests(ConnectorCase):
         worker.sync_once()
         self.assertEqual(self.state(res), ("dispatched", None))
         self.assertTrue(self.gate.in_flight("123"))
-        self.hub.advance(185)
+        self.hub.advance(240)  # past observe_by (send_by + 180 s)
         self.assertFalse(self.gate.in_flight("123"))
 
     def test_a_feeder_that_cant_feed_refuses_without_writing_or_holding(self):
@@ -316,8 +365,9 @@ class HoldStateTests(PageCase):
         fed = views.words("feed", "observed", None, portions=3)
         self.assertEqual((fed["tone"], fed["words"], fed["detail"]), ("good", "Fed", "3 portions"))
         unknown = views.words("feed", "timed_out", None)
-        self.assertEqual((unknown["tone"], unknown["words"], unknown["detail"]),
-                         ("warn", "Not confirmed", "Check the bowl"))
+        # The approved 0.3 words (they match the hub's own not-confirmed line for a feed).
+        self.assertEqual((unknown["tone"], unknown["words"]), ("warn", "Not confirmed"))
+        self.assertIn("Check the bowl", unknown["detail"])
 
 
 # -- the page (browser) ----------------------------------------------------------------------------------------
@@ -439,11 +489,85 @@ if _ui is not None:
             self.open(shell=True)
             self.assertFalse(self.page.locator("section.pk-feed").is_visible())
 
+        def test_a_refresh_that_changes_the_amount_mid_hold_cancels_it(self):
+            # Reviewer HIGH 2: the hold is bound to the feeder and amount it started on.
+            self.prime()
+            self.rewrite(self.ready())
+            sent = self.posts()
+            self.open(shell=True)
+            box = self.page.locator("#feed-go").bounding_box()
+            self.page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            self.page.mouse.down()
+            self.page.wait_for_timeout(800)
+
+            def two(body):
+                self.ready()(body)
+                for device in body["feeders"]:
+                    device["feed"]["last_portions"] = 2
+            self.rewrite(two)
+            self.page.evaluate("document.getElementById('refresh').click()")
+            self.page.wait_for_function("document.querySelector('.pk-go-label').textContent === 'Feed 2 portions'")
+            self.page.wait_for_timeout(3000)
+            self.page.mouse.up()
+            self.page.wait_for_timeout(500)
+            self.assertEqual((sent, self.page.evaluate("window.__tickets")), ([], []))
+
         def test_outside_the_shell_it_says_open_on_the_hub(self):
             self.prime()
             self.open()
             self.assertEqual(self.why(), "Open on the hub to feed")
             self.assertFalse(self.page.locator("#feed-go").is_visible())
+
+        @skipUnless(_ui.SHOTS, "Shots only (PETKIT_SHOTS).")
+        def test_shots_for_ux(self):
+            """Every state of the one-hold feed, at the wall screen, the desktop widths and a phone."""
+            for width in (1920, 1680, 1440, 1280, 390):
+                tag_ = f"hold-{width}"
+                self.page = self.new_page(width, 844 if width < 600 else 1080)
+                self.prime()
+                self.rewrite(self.ready())
+                self.posts(then=("dispatched", "dispatched", "observed"))
+                self.open(shell=True)
+                self.shot(f"{tag_}-1-idle")
+                box = self.page.locator("#feed-go").bounding_box()
+                self.page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                self.page.mouse.down()
+                self.page.wait_for_timeout(1500)
+                self.shot(f"{tag_}-2-holding")
+                self.page.wait_for_timeout(1700)
+                self.page.mouse.up()
+                self.page.wait_for_function("document.body.innerText.includes('Waiting for the feeder')", timeout=10_000)
+                self.shot(f"{tag_}-3-sent-waiting")
+                self.page.wait_for_function("document.body.innerText.includes('Fed')", timeout=15_000)
+                self.shot(f"{tag_}-4-fed")
+                # Not confirmed
+                self.page = self.new_page(width, 844 if width < 600 else 1080)
+                self.rewrite(self.ready())
+                self.posts(then=("dispatched", "timed_out"))
+                self.open(shell=True)
+                self.hold(3300)
+                self.page.wait_for_function("document.body.innerText.includes('Not confirmed')", timeout=10_000)
+                self.shot(f"{tag_}-5-not-confirmed")
+                # In flight at page load
+
+                def change(body):
+                    self.ready()(body)
+                    for device in body["feeders"]:
+                        device["in_flight"] = True
+                self.page = self.new_page(width, 844 if width < 600 else 1080)
+                self.rewrite(change)
+                self.open(shell=True)
+                self.shot(f"{tag_}-6-in-flight")
+                # Off the hub shell
+                self.page = self.new_page(width, 844 if width < 600 else 1080)
+                self.open()
+                self.shot(f"{tag_}-7-off-shell")
+                # Guest
+                self.admin = False
+                self.page = self.new_page(width, 844 if width < 600 else 1080)
+                self.open(shell=True)
+                self.shot(f"{tag_}-8-guest")
+                self.admin = True
 
     for _name in [n for n in dir(_ui.BrowserTests) if n.startswith("test_") and n not in HoldBrowserTests.__dict__]:
         setattr(HoldBrowserTests, _name, None)
