@@ -42,6 +42,8 @@ log = logging.getLogger(__name__)
 
 FEED = "feed"
 SCHEDULE = "petkit_schedule_edit"
+#: SDK 0.67's ``Confirmed`` (None on 0.66, whose hub has no confirmed result).
+_CONFIRMED = getattr(ap, "Confirmed", None)
 
 
 class _Refuse(Exception):
@@ -102,7 +104,9 @@ def execute(appliance, cmd):
         else:
             log.info("%s: PetKit returned no feed record id; the hub can't be told it was fed", appliance.key)
         return ap.Accepted("Sent to the feeder.")
-    return ap.Accepted("Schedule saved.")
+    # PetKit saved the plan without an error, and a plan has no sensor to read it back against
+    # (observe=None): SDK 0.67's Confirmed ("Confirmed by PetKit"). On 0.66 it stays Accepted.
+    return _CONFIRMED("Schedule saved.") if _CONFIRMED is not None else ap.Accepted("Schedule saved.")
 
 
 async def _attempt(client, operation, pin, cmd, ctx, state):

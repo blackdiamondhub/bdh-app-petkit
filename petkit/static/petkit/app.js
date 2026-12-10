@@ -64,6 +64,13 @@
     detail: (UNCONFIRMED[kind] || UNCONFIRMED[""]).replace("{day}", ctx.day || "That day") });
   // How many times a command's status is asked for before the page stops and says Not confirmed.
   const POLL_TRIES = 120;
+  // Appliance control paused on the hub (P1): the sheet refused with code "paused". The line is the
+  // one the hub gives this person (views.PAUSED_GUEST / PAUSED_ADMIN). Feed then waits PAUSE_WAIT
+  // before it can be tried again; no hub read says when the pause ends.
+  const PAUSED = JSON.parse(document.getElementById("pk-paused").textContent);
+  const PAUSE_WAIT = 60000;
+  let pausedUntil = 0;
+  function pauseFeed() { pausedUntil = Date.now() + PAUSE_WAIT; setTimeout(rerender, PAUSE_WAIT + 50); }
   // The reason a result line already gives, per slot (offline, busy, too_soon, limit): the amber
   // line above the button doesn't say it again while that result shows.
   const shownCause = {};
@@ -152,6 +159,7 @@
     }
     if (noSheet || !hasSheet()) return { line: "Open PetKit from the home screen to feed." };
     if (asking) return { line: "" };
+    if (Date.now() < pausedUntil) return { line: PAUSED, cause: "paused" };
     if (offline(device)) return { line: "The feeder is offline.", cause: "offline" };
     const left = waitFor(device);
     if (left > COUNTDOWN) return { line: `Feeding limit reached. Try again at ${atText(left)}.`, cause: "limit" };
@@ -181,6 +189,9 @@
     const line = why && !(why.cause && why.cause === shownCause.today) ? why.line : "";
     $("feed-why-text").textContent = line;
     $("feed-why").hidden = !line;
+    // A pause is waiting, not a fault: the pause icon, the same amber.
+    $("feed-why").querySelector("i").className =
+      `fa-solid ${why && why.cause === "paused" ? "fa-circle-pause" : "fa-triangle-exclamation"}`;
     go.querySelector(".pk-go-label").textContent = `Feed ${portionsText(chosen)}`;
     const sub = go.querySelector(".pk-go-sub");
     sub.textContent = cupsFor(device, chosen) || "";
@@ -250,6 +261,7 @@
         entry.final = res.final;
         entry.at = res.at || entry.at;
         if (res.state === "refused" && res.reason === "offline") offlineAt[entry.key] = (latest && latest.updated_at) || 0;
+        if (res.state === "refused" && res.reason === "paused") pauseFeed();
         if (latestIn(entry.slot) === entry && (entry.final || JSON.stringify(text) !== was)) showResult(entry.slot, text);
         if (entry.final) rerender();
         else renderRequests();
@@ -271,7 +283,7 @@
   // Which blocked reason a refusal gives (so the amber line doesn't repeat it).
   function causeOf(entry, res) {
     if (res.state !== "refused") return null;
-    if (res.reason === "offline" || res.reason === "busy") return res.reason;
+    if (res.reason === "offline" || res.reason === "busy" || res.reason === "paused") return res.reason;
     if (entry.kind !== "feed") return null;
     return { rate_limited: "too_soon", cap_reached: "limit" }[res.reason] || null;
   }
@@ -300,6 +312,13 @@
     }
     if (code === "rate_limited" && typeof error.retry_after === "number") {
       showResult(slot, { tone: "bad", words: "Not sent", ...retryText(kind, Math.ceil(error.retry_after)) });
+      return;
+    }
+    if (code === "paused") {
+      // Nothing was sent. Feed dims for a while (the amber line says why once this clears), then
+      // can be tried again.
+      pauseFeed();
+      showResult(slot, { tone: "bad", words: "Not sent", detail: PAUSED, cause: "paused" });
       return;
     }
     // Never the hub's own message: it can name reasons a guest shouldn't see.

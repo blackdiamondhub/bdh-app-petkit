@@ -143,9 +143,10 @@ class BrowserTests(StaticLiveServerTestCase):
         self.states = {}
 
         def status(command_id):
-            state, reason = self.states.get(command_id, ("accepted", None))
+            state, reason, *final = self.states.get(command_id, ("accepted", None))
             return ap.CommandResult.from_dict({"command_id": command_id, "state": state, "reason": reason,
-                                               "at": time.time(), "value_observed": None})
+                                               "at": time.time(), "value_observed": None,
+                                               "final": bool(final and final[0])})
         patcher = mock.patch.object(views.ap.client, "status", status)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -461,6 +462,90 @@ class BrowserTests(StaticLiveServerTestCase):
                 self.page.wait_for_function("!document.getElementById('feed-why').hidden")
                 self.assertRegex(self.why(), f"^{line[cause]}$")
 
+    # -- SDK 0.67: control paused on the hub (P1), terminal Sent, a schedule edit PetKit confirmed --------
+
+    def paused_feed(self, admin, expected):
+        self.admin = admin
+        self.prime()
+        self.rewrite(self.ready())
+        self.page.clock.install()
+        self.open(shell=True)
+        # The hub's sheet turned it away: nothing was sent.
+        self.page.evaluate("() => { window.__reject = { code: 'paused', message: 'hub words' }; }")
+        self.page.click("#feed-go")
+        self.page.wait_for_function("document.getElementById('result').dataset.tone === 'bad'")
+        self.assertEqual(self.line("#result"), f"Not sent {expected}")
+        self.assertNotIn("hub words", self.line("#result"))
+        go = self.page.locator("#feed-go")
+        self.assertTrue(go.is_disabled())
+        self.assertIsNone(self.why())  # said once: the result gives the reason
+        self.shot(f"{'admin' if admin else 'guest'}-paused-result-1920")
+        # Once the red line clears, the amber line says why Feed is dimmed, with the pause icon.
+        self.page.evaluate("() => { window.__reject = null; }")
+        self.page.clock.fast_forward(11000)
+        self.page.wait_for_function("document.getElementById('result').hidden")
+        self.page.wait_for_function("!document.getElementById('feed-why').hidden")
+        self.assertEqual(self.why(), expected)
+        self.assertEqual(self.page.locator("#feed-why .fa-circle-pause").count(), 1)
+        self.assertEqual(self.page.locator("#feed-why .fa-triangle-exclamation").count(), 0)
+        self.assertTrue(go.is_disabled())
+        self.shot(f"{'admin' if admin else 'guest'}-paused-dimmed-1920")
+        # After a minute Feed can be tried again, and the line and icon go back to normal.
+        self.page.clock.fast_forward(50000)
+        self.page.wait_for_function("!document.getElementById('feed-go').disabled")
+        self.assertIsNone(self.why())
+        self.assertEqual(self.page.locator("#feed-why .fa-triangle-exclamation").count(), 1)
+
+    def test_a_guest_turned_away_while_control_is_paused_reads_the_guest_line(self):
+        self.paused_feed(False, "Control is paused for now. Try again later.")
+
+    def test_an_admin_turned_away_while_control_is_paused_reads_why(self):
+        self.paused_feed(True, "Control is paused for maintenance.")
+
+    @skipUnless(hasattr(views.ap, "Confirmed"), "SDK 0.67")
+    def test_a_command_the_hub_refused_as_paused_dims_feed_too(self):
+        self.prime()
+        self.answer()
+        self.rewrite(self.ready())
+        self.open(shell=True)
+        self.states["cmd-1"] = ("refused", "paused")
+        self.page.click("#feed-go")
+        self.page.wait_for_function("document.getElementById('result').dataset.tone === 'bad'")
+        self.assertEqual(self.line("#result"), "Not sent Control is paused for maintenance.")
+        self.page.wait_for_timeout(500)
+        self.assertTrue(self.page.locator("#feed-go").is_disabled())
+        self.assertIsNone(self.why())
+
+    @skipUnless(hasattr(views.ap, "Confirmed"), "SDK 0.67")
+    def test_a_final_sent_is_not_pending_and_a_confirmed_schedule_edit_is_done(self):
+        self.prime()
+        self.answer()
+        self.rewrite(self.ready())
+        self.open(shell=True)
+        # Negative control: a pending dispatched spins and waits for the feeder.
+        self.page.click("#feed-go")
+        self.states["cmd-1"] = ("dispatched", None)
+        self.shows("#result", "Waiting for the feeder…")
+        self.assertEqual(self.page.locator("#result .pk-spinner").count(), 1)
+        self.assertEqual(self.page.locator("#result").get_attribute("data-tone"), "pending")
+        self.assertTrue(self.page.locator("#feed-go").is_disabled())
+        # Final: "Sent", grey, no spinner, never "Fed", and the button is given back.
+        self.states["cmd-1"] = ("dispatched", None, True)
+        self.page.wait_for_function("document.getElementById('result').dataset.tone === 'neutral'")
+        self.assertEqual(self.line("#result"), "Sent")
+        self.assertEqual(self.page.locator("#result .pk-spinner").count(), 0)
+        self.page.wait_for_function("!document.getElementById('feed-go').disabled")
+        self.shot("admin-feed-sent-final-1920")
+        # A schedule edit PetKit confirmed: the green done words, and polling stops.
+        self.page.click("#tab-schedule")
+        self.page.click("#pause-day")
+        self.shows("#schedule-result", "Pausing Sunday…")
+        self.states["cmd-2"] = ("confirmed", None)
+        self.page.wait_for_function("document.getElementById('schedule-result').dataset.tone === 'good'")
+        self.assertEqual(self.line("#schedule-result"), "Paused No meals on Sunday.")
+        self.page.wait_for_function("!document.getElementById('pause-day').disabled")
+        self.shot("admin-schedule-confirmed-1920")
+
     def test_when_the_page_stops_asking_it_says_not_confirmed_gives_the_controls_back_and_sends_nothing(self):
         self.prime()
         self.answer()
@@ -584,3 +669,36 @@ class BrowserTests(StaticLiveServerTestCase):
                     if tab is None:
                         self.assertGreaterEqual(self.page.locator("#feed-go").bounding_box()["height"], 48)
                     self.shot(f"{role}-{tab or 'today'}-{width}")
+
+    def test_the_paused_and_final_sent_lines_fit_from_phone_to_the_wall_screen(self):
+        """SDK 0.67's new lines (paused, in red then amber; a final Sent) at every width."""
+        self.prime()
+        for width in WIDTHS:
+            for role in ("admin", "guest"):
+                self.admin = role == "admin"
+                with self.subTest(width=width, role=role):
+                    self.page = self.new_page(width, 844 if width < 600 else 1080)
+                    self.rewrite(self.ready())
+                    self.page.clock.install()
+                    self.open(shell=True)
+                    self.page.evaluate("() => { window.__reject = { code: 'paused' }; }")
+                    self.page.click("#feed-go")
+                    self.page.wait_for_function("document.getElementById('result').dataset.tone === 'bad'")
+                    self.assertEqual(self.page.evaluate(OVERFLOW), [])
+                    self.shot(f"{role}-paused-result-{width}")
+                    self.page.clock.fast_forward(11000)
+                    self.page.wait_for_function("!document.getElementById('feed-why').hidden")
+                    self.assertEqual(self.page.evaluate(OVERFLOW), [])
+                    self.shot(f"{role}-paused-dimmed-{width}")
+        self.answer()
+        self.admin = True
+        for width in WIDTHS:
+            with self.subTest(width=width, state="sent"):
+                self.page = self.new_page(width, 844 if width < 600 else 1080)
+                self.rewrite(self.ready())
+                self.open(shell=True)
+                self.states = {f"cmd-{n}": ("dispatched", None, True) for n in range(1, 4)}
+                self.page.click("#feed-go")
+                self.page.wait_for_function("document.getElementById('result').dataset.tone === 'neutral'")
+                self.assertEqual(self.page.evaluate(OVERFLOW), [])
+                self.shot(f"admin-feed-sent-final-{width}")

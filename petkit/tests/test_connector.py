@@ -10,10 +10,11 @@ import ast
 import asyncio
 import tempfile
 import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest import mock
+from unittest import mock, skipUnless
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -53,6 +54,8 @@ PACKAGE = Path(__file__).resolve().parents[1]
 REAL_FEED, REAL_SAVE_PLAN = cloud.feed, cloud.save_plan
 CREDENTIALS = ("fixture@example.invalid", "private-account-password", "US")
 ZONE = ZoneInfo("America/Los_Angeles")
+# What a saved schedule edit reads as: PetKit's own word is `confirmed` on SDK 0.67, else dispatched.
+SAVED = "confirmed" if hasattr(ap, "Confirmed") else "dispatched"
 
 
 def plan():
@@ -581,7 +584,7 @@ class TransportTests(ConnectorCase):
         self.assertEqual(self.server.posts(), [self.FEED_PATH])
         self.assertGreater(self.gate.left("123"), 0)
         res = self.send("schedule")
-        self.assertEqual(self.state(res)[0], "dispatched")
+        self.assertEqual(self.state(res)[0], SAVED)
         self.assertEqual(self.server.posts(), [self.FEED_PATH, self.PLAN_PATH])
 
     def test_a_relogin_inside_the_write_still_posts_once_when_nothing_changed(self):
@@ -735,7 +738,7 @@ class ScheduleTests(ConnectorCase):
 
     def test_a_schedule_edit_is_saved_once_against_the_revision_the_admin_saw(self):
         res = self.hub.confirm(self.key, "petkit_schedule_edit", self.change(domain.revision(plan())))
-        self.assertEqual(self.state(res)[0], "dispatched")
+        self.assertEqual(self.state(res)[0], SAVED)
         self.assertEqual(len(self.cloud.saves), 1)
         self.assertEqual(self.cloud.saves[0][0]["suspended"], 1)
 
@@ -750,6 +753,76 @@ class ScheduleTests(ConnectorCase):
                                principal="guest")
         self.assertEqual(res["state"], "refused")
         self.assertEqual(self.vendor.writes, [])
+
+
+@skipUnless(hasattr(ap, "Confirmed"), "SDK 0.67")
+class Sdk067Tests(ConnectorCase):
+    """plan-delta-h2 §13.7: a confirmed schedule edit, a feed that is only Fed on its own
+    attempt-bound record, and every report saying when PetKit was asked."""
+
+    def setUp(self):
+        super().setUp()
+        self.connect()
+
+    def reports(self):
+        return [r for r in self.hub.reports if r["op"] == "report"]
+
+    def test_a_schedule_edit_petkit_saved_is_confirmed_and_final(self):
+        res = self.hub.confirm(self.key, "petkit_schedule_edit", {
+            "change": {"operation": "pause", "day": 1, "paused": True}, "revision": domain.revision(plan())})
+        out = self.hub.status(res["command_id"])
+        self.assertEqual((out.state, out.reason), ("confirmed", None))
+        self.assertTrue(out.final)
+        self.assertEqual(len(self.cloud.saves), 1)
+
+    def test_a_feed_is_never_confirmed_only_dispatched_until_its_record(self):
+        res = self.feed(1)
+        out = self.hub.status(res["command_id"])
+        self.assertEqual(out.state, "dispatched")
+        self.assertFalse(out.final)
+
+    def test_every_report_says_when_petkit_was_asked(self):
+        # sampled_at is when the poll asked PetKit, not when the report went out: a slow answer must
+        # not look fresher than it is.
+        asked = []
+        read = cloud.read
+
+        async def slow_read(client):
+            asked.append(time.time())
+            await asyncio.sleep(0.05)
+            return await read(client)
+
+        before = time.time()
+        with mock.patch.object(cloud, "read", slow_read):
+            worker.sync_once()
+        reps = self.reports()
+        self.assertTrue(reps)
+        for rep in reps:
+            with self.subTest(rep=rep.get("command_id")):
+                self.assertIn("sampled_at", rep)
+        self.assertTrue(before <= reps[-1]["sampled_at"] <= asked[-1])
+
+    def test_the_feed_record_is_reported_with_the_polls_read_time(self):
+        res = self.feed(2)
+        sent = time.time()
+        worker.sync_once()
+        self.assertEqual(self.state(res), ("observed", None))
+        tied = [r for r in self.reports() if r.get("command_id") == res["command_id"]]
+        self.assertEqual(len(tied), 1)
+        self.assertGreaterEqual(tied[0]["sampled_at"], sent)
+
+    def test_a_read_that_started_before_the_send_doesnt_settle_the_feed(self):
+        # The class of bug: an answer PetKit gave before the feed was sent is not evidence of it.
+        earlier = time.time()
+        res = self.feed(2)
+        device = self.cloud.entries()[0]["public"]
+        worker._settle(device, self.key, earlier)
+        self.assertEqual(self.state(res), ("dispatched", None))
+        self.assertEqual(sum(len(v) for v in worker.pending().values()), 1)
+        # Positive control: the same record, read after the send, settles it.
+        worker._settle(device, self.key, time.time())
+        self.assertEqual(self.state(res), ("observed", None))
+        self.assertEqual(worker.pending(), {})
 
 
 class SourceGuardTests(SimpleTestCase):

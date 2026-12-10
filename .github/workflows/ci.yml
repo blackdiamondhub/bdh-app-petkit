@@ -15,7 +15,7 @@ jobs:
           python-version: "3.12"
       - name: Install test dependencies
         run: |
-          python -m pip install "bdh-sdk[runtime] @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.66.0b3/bdh_sdk-0.66.0b3-py3-none-any.whl"
+          python -m pip install "bdh-sdk[runtime] @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.67.0b1/bdh_sdk-0.67.0b1-py3-none-any.whl"
           python -m pip install -e ".[test]"
           python -m playwright install --with-deps chromium
       - name: Check and test
@@ -30,5 +30,5 @@ jobs:
     uses: blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0
     with:
       app_id: petkit
-      # The appliance model (execute, register) is in 0.66.0bN until v0 has it.
-      sdk_ref: v0.66.0b3
+      # Confirmed, sampled_at, paused and the visitor-bound ticket are in 0.67.0bN until v0 has them.
+      sdk_ref: v0.67.0b1
