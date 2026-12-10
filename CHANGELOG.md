@@ -5,11 +5,16 @@
 Built for bdh-sdk 0.67.0b1 and still runs on 0.66 (same floor, bdh-sdk>=0.66.0b3; 0.67 features are detected).
 
 - Every report carries `sampled_at`: when that poll asked PetKit. A feed is Fed only from its own dispensed record, read by a poll that began after the feed was sent; an earlier read leaves it waiting for the next poll. Without this a feed on SDK 0.67 would never read Fed.
-- A schedule save PetKit accepted is Confirmed and reads "Saved" / "Removed" / "Paused" / "Resumed" at once. A feed is never confirmed on PetKit's word: it stays "Sent · Waiting for the feeder…" until its record, and a final dispatched reads a grey "Sent" with no spinner, never "Fed".
+- A schedule save is Confirmed only on PetKit's own acknowledgment: a JSON reply whose `result` is `"success"`, captured at our transport (pypetkitapi 1.31.1 returns True for any 200, even a non-JSON body or a `null` result; the vendor library is not patched). Any other reply leaves it a final Sent ("Sent" / "Refresh the schedule to be sure."). Either way the save is posted once and never retried.
+- A confirmed schedule change shows an outlined green check, its head ("Day paused", "Day resumed", "Saved", "Removed") and a second line ending "Confirmed by PetKit" (with " · <time>" on the wall, not on phones). A confirmed pause or resume shows the day paused (or back on) at once: the button, the "Paused" chip and the dimmed meals. A newer read from PetKit replaces it.
+- A feed is never confirmed on PetKit's word: it stays "Sent · Waiting for the feeder…" until its record. A final dispatched reads a grey ⓘ "Sent" with "Check the bowl to be sure." on a second line, no spinner, never "Fed".
 - While the hub has appliance control paused, the sheet's answer reads red "Not sent" with "Control is paused for now. Try again later." for guests and "Control is paused for maintenance." for admins. Feed then stays dimmed for a minute with the same words and a pause icon on the amber line.
 - Feeding still goes through the hub's sheet (S14), which binds the command to the visitor; nothing changes in the app for the 0.67 visitor-bound ticket.
 - CI runs against SDK v0.67.0b1 (sdk_ref and the wheel).
 - Rollout: install this beta at Mercer Island before the runtime base moves to SDK 0.67 (the 0.3.0b1 image rebuilt on 0.67 would never read Fed).
+- On SDK 0.66 (the fallback) there is no confirmed state and the hub's CommandResult has no `final`, so a final dispatched is not known to be final: the page keeps asking until it says "Not confirmed". Schedule saves read as Sent then "Not confirmed" there; this goes away on 0.67.
+- The hub vid gate merges only after SDK 0.67.0 final AND stable Gemstone and PetKit images built on it are installed at both sites.
+
 ## 0.3.0b1
 
 PetKit becomes a hub connector on bdh-sdk 0.66.0b3 (the appliance model, M5).

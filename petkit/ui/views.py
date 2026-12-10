@@ -92,8 +92,17 @@ NOT_ALLOWED_DETAIL = "Not allowed from here."
 NOT_ALLOWED_ADMIN = f"{NOT_ALLOWED_DETAIL} Check PetKit's permissions in {reads.cloud.SETTINGS}."
 NOT_DONE_DETAIL = "The feeder couldn't do it. Try again."
 REPLACED = ("neutral", "Replaced", "A newer request took its place.")
-# Sent, and final: the hub will learn nothing more (grey, no spinner, not an error).
-SENT = ("neutral", "Sent", "")
+# Sent, and final: the hub will learn nothing more (grey ⓘ, no spinner, not an error), with a second
+# line saying where to look (UX B3). Tone "sent": the page puts the second line under the head.
+SENT_LINE = {"feed": "Check the bowl to be sure.", "meal_save": "Refresh the schedule to be sure.",
+             "meal_remove": "Refresh the schedule to be sure.", "pause": "Refresh the schedule to be sure.",
+             "resume": "Refresh the schedule to be sure.", None: "Refresh to check."}
+# PetKit's own "success" for a schedule change nothing reads back (SDK 0.67 confirmed, UX B4): an
+# outlined green check (tone "conf", never the observed "good"), its head, and a second line ending in
+# CONFIRMED_BY. On the wall the page puts " · <time>" after CONFIRMED_BY; phones leave it off.
+CONFIRMED_BY = "Confirmed by PetKit"
+CONFIRMED = {"meal_save": "Saved", "meal_remove": "Removed", "pause": "Day paused", "resume": "Day resumed",
+             None: "Done"}
 # Appliance control paused on the hub (P1). Guests get the guest-safe line, admins the reason.
 PAUSED_GUEST = "Control is paused for now. Try again later."
 PAUSED_ADMIN = "Control is paused for maintenance."
@@ -145,6 +154,12 @@ def _seen(kind, portions, ctx):
     return ""
 
 
+def _confirmed(kind, ctx):
+    if kind == "pause":
+        return f"{_seen(kind, None, ctx)} {CONFIRMED_BY}."
+    return f"{CONFIRMED_BY}."
+
+
 def _not_sent(kind, reason, admin):
     if reason in NOT_SENT_DETAIL:
         return NOT_SENT_DETAIL[reason]
@@ -158,7 +173,8 @@ def _not_sent(kind, reason, admin):
 
 def words(kind, state, reason, portions=None, ctx=None, admin=False, final=False):
     """``{tone, words, detail}`` for a command of ``kind`` in ``state``. Tone: pending (neutral, a
-    spinner), good (green), warn (amber), bad (red) or neutral (grey). ``final``: the hub's ``final``
+    spinner), good (green, observed), conf (outlined green, PetKit's word), warn (amber), bad (red),
+    sent (grey ⓘ, a final Sent) or neutral (grey). ``final``: the hub's ``final``
     (a ``dispatched`` that is final is "Sent", with nothing more to wait for)."""
     kind = kind if kind in KINDS else None
     ctx = ctx or {}
@@ -168,7 +184,7 @@ def words(kind, state, reason, portions=None, ctx=None, admin=False, final=False
         text = ("pending", PENDING[kind].format(day=day) if day else PENDING[kind].replace(" {day}", ""), "")
     elif state == "dispatched" and final:
         # SDK 0.67: sent, and that is all the hub will know. Not pending, not an error, never "Fed".
-        text = SENT
+        text = ("sent", "Sent", SENT_LINE[kind])
     elif state == "dispatched":
         text = ("pending", "Sent", WAITING)
     elif state == "observed":
@@ -176,7 +192,10 @@ def words(kind, state, reason, portions=None, ctx=None, admin=False, final=False
     elif state == "confirmed":
         # PetKit said it saved a change nothing can read back (a schedule edit). "Fed" needs the
         # feeder's own record (observed), so a feed is never "Fed" on PetKit's word alone.
-        text = SENT if kind == "feed" else ("good", DONE[kind], _seen(kind, portions, ctx))
+        if kind == "feed":
+            text = ("sent", "Sent", SENT_LINE[kind])
+        else:
+            text = ("conf", CONFIRMED[kind], _confirmed(kind, ctx))
     elif state == "timed_out":
         text = ("warn", "Not confirmed", UNCONFIRMED[kind].format(**fill))
     elif state == "refused" and reason == "paused":

@@ -85,6 +85,9 @@ class SendGate:
     def __init__(self, check):
         self._check = check
         self.post_started = False
+        # PetKit's answer to the write as it came off the wire: (was it JSON, its ``result``).
+        # pypetkitapi turns any 200 into True, so only this can tell an acknowledgment apart.
+        self.answer = None
 
     async def open(self):
         if self.post_started:
@@ -144,6 +147,17 @@ def record_id(response):
     return None
 
 
+def plan_acknowledged(answer):
+    """Whether PetKit's answer to a feeding-plan save says it saved: a JSON reply whose
+    ``result`` is ``"success"``. Anything else (no answer captured, a non-JSON body, a
+    ``null`` or other result) is ambiguous, so the save is only Sent, never Confirmed.
+    """
+    if not (isinstance(answer, tuple) and len(answer) == 2 and answer[0] is True):
+        return False
+    result = answer[1]
+    return isinstance(result, str) and result.strip().lower() == "success"
+
+
 def account_hash(current=None):
     """A short opaque id for the signed-in account (email and country), never the email itself.
 
@@ -188,7 +202,10 @@ class SingleAttemptRequest(PrepReq):
         ) as resp:
             if write and 300 <= resp.status < 400:
                 raise SentUncertain("PetKit redirected the write. It went out once and won't be repeated.")
-            return await self._handle_response(resp, target)
+            answer = await self._handle_response(resp, target)
+            if write:
+                send.answer = (resp.content_type == "application/json", copy.deepcopy(answer))
+            return answer
 
     async def request(self, *args, **kwargs):
         result = await super().request(*args, **kwargs)
@@ -384,7 +401,15 @@ async def feed(client, device_id, amount, send):
 
 
 async def save_plan(client, device_id, days, send):
-    """One feeding-plan save through ``send`` (a :class:`SendGate`)."""
+    """One feeding-plan save through ``send`` (a :class:`SendGate`): whether PetKit acknowledged it.
+
+    False means the save went out once but PetKit's answer doesn't say it took
+    (see :func:`plan_acknowledged`); it is never sent again.
+    """
     accepted = await _gated(send, client.send_api_request(int(device_id), FeederCommand.SAVE_FEED, days))
     if accepted is not True:
         raise CloudError("PetKit did not acknowledge the schedule change. Reload before trying again.")
+    acked = plan_acknowledged(send.answer)
+    if not acked:
+        log.info("PetKit plan save answered %s", shape(send.answer and send.answer[1]))
+    return acked

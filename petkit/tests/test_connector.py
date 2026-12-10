@@ -88,6 +88,7 @@ class FakeCloud:
         self.fail_feed = None
         self.feeds = []
         self.saves = []
+        self.plan_ack = True  # PetKit answered the plan save with its "success"
 
     def entries(self):
         raw = {"feedDailyList": [dict(d) for d in self.days], "userId": "private-user-id"}
@@ -127,6 +128,7 @@ class FakeCloud:
         self.vendor.write("plan", days)
         self.saves.append(days)
         self.days = days
+        return self.plan_ack
 
 
 class ConnectorCase(SimpleTestCase):
@@ -479,6 +481,7 @@ class LoopbackPetKit:
         self.hits = []
         self.delay = 0.0
         self.redirect = None  # 307 or 308: answer every write with that redirect
+        self.plan_reply = lambda: web.json_response({"result": "success"})  # the plan save's answer
         self.url = self._run(self._start())
 
     def _run(self, coro):
@@ -501,6 +504,8 @@ class LoopbackPetKit:
             await asyncio.sleep(self.delay)
         if self.redirect:
             return web.Response(status=self.redirect, headers={"Location": "/latest/moved"})
+        if request.path.endswith("/" + PetkitEndpoint.SAVE_FEED):
+            return self.plan_reply()
         return web.json_response({"result": "f1"})
 
     def posts(self):
@@ -655,6 +660,36 @@ class TransportTests(ConnectorCase):
                         self.assertGreater(self.gate.left("123"), 0)
                     self.clock[0] += 200
                     self.hub.advance(130)
+
+    def test_an_ambiguous_plan_answer_is_posted_once_and_never_confirmed(self):
+        # pypetkitapi 1.31.1 turns each of these 200s into True; only the reply itself tells.
+        replies = {
+            "a non-JSON body": lambda: web.Response(text="OK", content_type="text/html"),
+            "a JSON null result": lambda: web.json_response({"result": None}),
+            "a JSON true result": lambda: web.json_response({"result": True}),
+            "another JSON word": lambda: web.json_response({"result": "f1"}),
+            "success as text, not JSON": lambda: web.Response(text="success", content_type="text/plain"),
+        }
+        for label, reply in replies.items():
+            with self.subTest(reply=label):
+                self.server.hits.clear()
+                self.server.plan_reply = reply
+                res = self.send("schedule")
+                self.assertEqual(self.server.posts(), [self.PLAN_PATH])  # exactly one POST, no retry
+                self.assertEqual(self.state(res)[0], "dispatched")
+                self.assertNotEqual(self.hub.status(res["command_id"]).state, "confirmed")
+                self.hub.advance(600)
+                self.hub.sweep()  # the hub's confirm window runs out
+                got = self.hub.status(res["command_id"])
+                self.assertEqual(got.state, "dispatched")
+                if hasattr(ap, "Confirmed"):
+                    self.assertTrue(got.final)  # SDK 0.67: a final Sent, not "Not confirmed"
+
+    def test_a_success_plan_answer_is_confirmed(self):
+        # Positive control for the test above: PetKit's JSON "success" is the acknowledgment.
+        res = self.send("schedule")
+        self.assertEqual(self.server.posts(), [self.PLAN_PATH])
+        self.assertEqual(self.state(res)[0], SAVED)
 
     def test_the_loopback_would_see_a_followed_redirect(self):
         # Negative control: aiohttp's default follows a 307 and POSTs again, which the test would catch.

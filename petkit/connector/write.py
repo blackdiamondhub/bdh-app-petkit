@@ -104,9 +104,12 @@ def execute(appliance, cmd):
         else:
             log.info("%s: PetKit returned no feed record id; the hub can't be told it was fed", appliance.key)
         return ap.Accepted("Sent to the feeder.")
-    # PetKit saved the plan without an error, and a plan has no sensor to read it back against
-    # (observe=None): SDK 0.67's Confirmed ("Confirmed by PetKit"). On 0.66 it stays Accepted.
-    return _CONFIRMED("Schedule saved.") if _CONFIRMED is not None else ap.Accepted("Schedule saved.")
+    # A plan has no sensor to read it back against (observe=None). Only PetKit's own "success"
+    # answer makes it SDK 0.67's Confirmed ("Confirmed by PetKit"); an ambiguous answer is only
+    # Sent (final dispatched). On 0.66 it stays Accepted either way.
+    if result is True and _CONFIRMED is not None:
+        return _CONFIRMED("Schedule saved.")
+    return ap.Accepted("Schedule sent." if result is not True else "Schedule saved.")
 
 
 async def _attempt(client, operation, pin, cmd, ctx, state):
@@ -199,4 +202,4 @@ async def _schedule(client, pin, cmd, ctx, state):
     except domain.InvalidPlan as exc:
         raise _Refuse("invalid_value", str(exc)) from None
     await _permit(ctx, cmd, state)
-    await cloud.save_plan(client, pin[1], updated, state["send"])
+    return await cloud.save_plan(client, pin[1], updated, state["send"])
