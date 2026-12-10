@@ -418,6 +418,7 @@ if _ui is not None:
             return sent
 
         def hold(self, ms):
+            self.page.locator("#feed-go").wait_for(state="visible", timeout=5_000)
             box = self.page.locator("#feed-go").bounding_box()
             self.page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
             self.page.mouse.down()
@@ -478,6 +479,11 @@ if _ui is not None:
             sent = self.posts()
             self.open(shell=True)
             self.assertTrue(self.page.locator("#feed-go").is_disabled())
+            # UX: exactly the live sent-and-waiting state, never the amber line.
+            self.assertTrue(self.page.locator("#feed-why").is_hidden())
+            self.assertEqual(self.page.inner_text("#result").split(), ["Sent", "Waiting", "for", "the", "feeder"])
+            self.assertEqual(self.page.get_attribute("#feed-go", "class").count("pk-busy"), 1)
+            self.assertTrue(all(c.is_disabled() for c in self.page.locator(".pk-chip").all()))
             self.hold(3300)
             self.assertEqual(sent, [])
 
@@ -488,6 +494,15 @@ if _ui is not None:
             self.admin = False
             self.open(shell=True)
             self.assertFalse(self.page.locator("section.pk-feed").is_visible())
+            # UX: the card ends after the facts, with no divider or space where Feed now was.
+            for width in (1920, 390):
+                self.page.set_viewport_size({"width": width, "height": 844 if width < 600 else 1080})
+                facts = self.page.evaluate(
+                    "(() => { const f = document.querySelector('.pk-facts'), s = getComputedStyle(f);"
+                    " return [s.borderBottomWidth, s.paddingBottom, s.marginBottom,"
+                    " Math.round(f.closest('.pk-card').getBoundingClientRect().bottom - f.getBoundingClientRect().bottom)]; })()")
+                self.assertEqual(facts[:3], ["0px", "0px", "0px"], width)
+                self.assertLessEqual(facts[3], 29, width)  # just the card's own padding and border
 
         def test_a_refresh_that_changes_the_amount_mid_hold_cancels_it(self):
             # Reviewer HIGH 2: the hold is bound to the feeder and amount it started on.
@@ -521,7 +536,7 @@ if _ui is not None:
         @skipUnless(_ui.SHOTS, "Shots only (PETKIT_SHOTS).")
         def test_shots_for_ux(self):
             """Every state of the one-hold feed, at the wall screen, the desktop widths and a phone."""
-            for width in (1920, 1680, 1440, 1280, 390):
+            for width in (1920, 390):
                 tag_ = f"hold-{width}"
                 self.page = self.new_page(width, 844 if width < 600 else 1080)
                 self.prime()

@@ -209,6 +209,7 @@
   // hold that fills sends exactly this, never what the page shows by then.
   let holdFor = null;
   let goLabel = null;
+  let flightShown = false;
   function cancelHold() {
     holdFor = null;
     const hold = holds();
@@ -217,11 +218,28 @@
   function renderFeed() {
     const device = feeder();
     // Feeding is an admin's: guests don't see Feed now at all.
-    $("feed-section").hidden = !(latest && latest.is_admin);
+    const hidden = !(latest && latest.is_admin);
+    $("feed-section").hidden = hidden;
+    // With Feed now hidden the card ends after the facts: no divider, no space under it.
+    app.querySelector(".pk-facts").classList.toggle("pk-facts-last", hidden);
     const usable = Boolean(device && connected(device) && device.supported);
     // While this page's feed is open, the button and chips keep what was asked for, held.
-    const busy = pending("today");
-    if (device && !picked && !busy && !asking) chosen = device.feed.last_portions;
+    const open = pending("today");
+    if (device && !picked && !open && !asking) chosen = device.feed.last_portions;
+    // A feed already in flight when the page loads (another screen, a reload) looks exactly like
+    // this page's own sent-and-waiting state: spinner on the locked button, chips locked, and
+    // "Sent · Waiting for the feeder" under it. Never an amber line.
+    const first = blocked();
+    const flight = !open && Boolean(first && first.cause === "in_flight");
+    const busy = open || flight;
+    const box = $(SLOTS.today);
+    if (flight && (box.hidden || flightShown)) {
+      showResult("today", { tone: "pending", words: "Sent", detail: "Waiting for the feeder", cause: "in_flight" });
+      flightShown = true;
+    } else if (!flight && flightShown) {
+      flightShown = false;
+      if (!open) showResult("today", null);
+    }
     if (holdFor && (!device || device.key !== holdFor.key || chosen !== holdFor.portions)) cancelHold();
     chips.forEach((chip) => {
       const count = Number(chip.dataset.portions);

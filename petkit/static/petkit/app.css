@@ -95,6 +95,8 @@ body.petkit-page { background: var(--cp-bg); color: var(--cp-text); font-size: 1
 .pk-warn { margin-right: 8px; width: 22px; height: 22px; flex: none; }
 .pk .pk-food-warn { display: flex; align-items: center; margin: -8px 0 20px; color: var(--cp-warning); font-size: 22px; font-weight: 600; }
 .pk-feed-head { margin-bottom: 16px; }
+/* Guests: Feed now is hidden, so the card ends at the facts (two classes beat the phone rule). */
+.pk-facts.pk-facts-last { margin-bottom: 0; padding-bottom: 0; border-bottom: 0; }
 .pk-feed-head h3 { font-size: 24px; }
 .pk-chips { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px; }
 .pk-chip {
