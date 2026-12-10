@@ -406,7 +406,8 @@ class CloudTests(SimpleTestCase):
 class PageGuardTests(SimpleTestCase):
     """Guards for the class of bug, not one instance of it."""
     root = Path(__file__).resolve().parent.parent
-    allowed = frozenset({"lbl", "sub", "visually-hidden"})
+    # bdh-hold is the SDK's own hold button (bdh/hold.css), not Bootstrap's.
+    allowed = frozenset({"lbl", "sub", "visually-hidden", "bdh-hold"})
 
     def sources(self):
         return {path.name: path.read_text() for path in (

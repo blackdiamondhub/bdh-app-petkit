@@ -6,7 +6,9 @@ Feed:
    account and the feeder's id and serial (``connector_changed`` otherwise).
 2. Read PetKit again and check it can feed now: same model, supported,
    online, idle, no fault, and no more than the verified 5 portions.
-3. Take the two-minute cooldown (``gate``), shared by every principal.
+3. Take the feeder (``gate``), shared by every principal and both feed controls: one feed in
+   flight at a time, until its record settles it or its observe window ends. Base ``feed``
+   also keeps its two-minute floor; the one-hold ``petkit_feed`` has none.
 4. ``ap.preflight(cmd)``: the hub's one write permit, checked last.
 5. One manual feed, through the operation's send gate (``cloud.SendGate``).
    The gate runs in the transport at the moment the POST is issued, after any
@@ -16,7 +18,7 @@ Feed:
    out and the attempt ends with no answer (the hub says "Not confirmed").
    Redirects aren't followed. Never retried.
 
-The cooldown is given back if and only if the gate never let the POST start,
+The claim is given back if and only if the gate never let the POST start,
 whatever ended the attempt: a refusal, an error, or the bridge's timeout
 cancelling it (the release runs on the cloud loop, in the operation's own
 ``finally``). Once the POST has started it stays. A refusal at 1-4 is a
@@ -41,6 +43,9 @@ from .errors import AppError
 log = logging.getLogger(__name__)
 
 FEED = "feed"
+#: The page's one-hold feed: base feed's whole path, without the hub's sheet or the two-minute floor.
+HOLD = "petkit_feed"
+FEEDS = (FEED, HOLD)
 SCHEDULE = "petkit_schedule_edit"
 #: SDK 0.67's ``Confirmed`` (None on 0.66, whose hub has no confirmed result).
 _CONFIRMED = getattr(ap, "Confirmed", None)
@@ -54,7 +59,7 @@ class _Refuse(Exception):
 
 
 def execute(appliance, cmd):
-    if cmd.control not in (FEED, SCHEDULE):
+    if cmd.control not in (*FEEDS, SCHEDULE):
         return ap.Refused("invalid_value", f"PetKit feeders have no {cmd.control} control.")
     pin = reads.parse_local_id(appliance.local_id)
     try:
@@ -63,13 +68,13 @@ def execute(appliance, cmd):
         return ap.Refused("hub_unreachable", "The hub couldn't confirm the PetKit account. Nothing was sent.")
     if pin is None or not all(current[:2]) or cloud.account_hash(current) != pin[0]:
         return ap.Refused("connector_changed", "The PetKit account changed. Nothing was sent.")
-    if cmd.control == FEED and (type(cmd.value) is not int or cmd.value not in domain.FEED_CHOICES):
+    if cmd.control in FEEDS and (type(cmd.value) is not int or cmd.value not in domain.FEED_CHOICES):
         return ap.Refused("invalid_value", "Choose 1 to 5 portions.")
     # ap.preflight needs this execute's scope; the PetKit client runs on its own event-loop thread.
     ctx = contextvars.copy_context()
     state = {"passed": False, "claim": None}
     state["send"] = cloud.SendGate(functools.partial(_at_write, ctx, cmd, current, state))
-    operation = _feed if cmd.control == FEED else _schedule
+    operation = _feed if cmd.control in FEEDS else _schedule
     try:
         result = cloud.bridge.call(_attempt, current, operation, pin, cmd, ctx, state)
     except cloud.NotSent as exc:
@@ -92,7 +97,7 @@ def execute(appliance, cmd):
     finally:
         from . import worker
         worker.poke()
-    if cmd.control == FEED:
+    if cmd.control in FEEDS:
         record_id = result
         try:
             gate.gate.sent(pin[1], cmd.value)
@@ -100,8 +105,9 @@ def execute(appliance, cmd):
             pass
         if record_id:
             from . import worker
-            worker.expect(pin[1], cmd, record_id, appliance.key)
+            worker.expect(pin[1], cmd, record_id, appliance.key, claim=state["claim"])
         else:
+            # Nothing can settle it: the feeder stays taken until the observe window ends.
             log.info("%s: PetKit returned no feed record id; the hub can't be told it was fed", appliance.key)
         return ap.Accepted("Sent to the feeder.")
     # A plan has no sensor to read it back against (observe=None). Only PetKit's own "success"
@@ -132,7 +138,7 @@ def _release(pin, state):
         try:
             gate.gate.release(pin[1], claim)
         except gate.GateError:
-            log.warning("PetKit cooldown couldn't be given back")
+            log.warning("PetKit feed claim couldn't be given back")
 
 
 async def _fresh(client, pin):
@@ -179,11 +185,13 @@ async def _feed(client, pin, cmd, ctx, state):
     if not device["can_feed"]:
         raise _Refuse("device_refused", "The feeder reports a fault.")
     try:
-        state["claim"] = gate.gate.claim(pin[1])
+        state["claim"] = gate.gate.claim(pin[1], hold_until=cmd.observe_by,
+                                         gap=0 if cmd.control == HOLD else gate.COOLDOWN)
     except gate.GateError:
-        raise _Refuse("busy", "The feeder's cooldown couldn't be checked. Nothing was sent.") from None
+        raise _Refuse("busy", "The feeder couldn't be checked. Nothing was sent.") from None
     if state["claim"] is None:
-        raise _Refuse("busy", "Wait two minutes between feeds.")
+        raise _Refuse("busy", "A feed is still on its way." if cmd.control == HOLD else
+                      "Wait for the last feed to finish, and two minutes between feeds.")
     await _permit(ctx, cmd, state)
     return await cloud.feed(client, pin[1], cmd.value * 10, state["send"])
 

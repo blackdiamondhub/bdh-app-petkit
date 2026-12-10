@@ -10,7 +10,7 @@ from bdh_sdk.tools import ToolError
 from django.apps import apps as django_apps
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
-from django.test import Client, SimpleTestCase, TransactionTestCase
+from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase
 from django.urls import reverse
 
 from petkit.connector import cloud, reads, snapshot
@@ -20,7 +20,9 @@ from petkit.ui import assistant, homepage, settings, views
 KEY = "kitchen_feeder"
 
 
-class PageCase(SimpleTestCase):
+class PageCase(TestCase):
+    # A TestCase, not SimpleTestCase: under the hub the page's {% csrf_token %} is kept in the
+    # hub's database-backed session, so rendering it writes to the database.
     def setUp(self):
         for target, attr, value in ((cloud, "credentials", lambda: CREDENTIALS),
                                     (views, "is_admin", lambda request: self.admin)):
@@ -80,7 +82,7 @@ class StateTests(PageCase):
         self.assertEqual(len(device["open"]), 1)
         self.assertFalse(device["open"][0]["final"])
         self.assertTrue(device["open"][0]["text"]["words"])
-        self.assertIsNotNone(device["next_feed_at"])
+        self.assertIsNone(device["next_feed_at"])  # 0.4: no countdown; the in-flight lock is the guard
 
     def test_an_unreachable_hub_still_shows_the_readings(self):
         self.prime()
@@ -245,9 +247,9 @@ class ResultWordsTests(SimpleTestCase):
                     self.assertNotIn("_", full)
                     for word in ("connector", "hub", "settings", "admin", "None", "{"):
                         self.assertNotIn(word, full.lower() if word.islower() else full)
-                    # "…" only on a word that's still pending.
-                    self.assertEqual("…" in text["words"], state == "accepted")
-                    self.assertEqual("…" in text["detail"], state == "dispatched")
+                    # "…" only on a word that's still pending (0.4: a feed's pending words have none, per UX).
+                    self.assertEqual("…" in text["words"], state == "accepted" and kind != "feed")
+                    self.assertEqual("…" in text["detail"], state == "dispatched" and kind != "feed")
                     if state == "refused":
                         self.assertEqual(text["words"], "Not sent")
                     if kind != "feed":
@@ -258,8 +260,8 @@ class ResultWordsTests(SimpleTestCase):
         def say(kind, state, reason=None, portions=None, ctx=CTX):
             text = views.result(_res(state, reason), kind, portions, ctx)["text"]
             return text["words"], text["detail"]
-        self.assertEqual(say("feed", "accepted"), ("Sending…", ""))
-        self.assertEqual(say("feed", "dispatched"), ("Sent", "Waiting for the feeder…"))
+        self.assertEqual(say("feed", "accepted"), ("Sending", ""))  # 0.4: UX, no "…" on a feed
+        self.assertEqual(say("feed", "dispatched"), ("Sent", "Waiting for the feeder"))
         self.assertEqual(say("feed", "observed", portions=1), ("Fed", "1 portion · 0.1 cup"))
         self.assertEqual(say("feed", "timed_out"),
                          ("Not confirmed", "The feeder didn't report back. Check the bowl before feeding again."))
@@ -367,7 +369,8 @@ class ResultWordsTests(SimpleTestCase):
                 line = "Check the bowl to be sure." if kind == "feed" else (
                     "Refresh to check." if kind is None else "Refresh the schedule to be sure.")
                 self.assertEqual(final, ("sent", "Sent", line))
-                self.assertEqual(pending, ("pending", "Sent", "Waiting for the feeder…"))
+                waiting = "Waiting for the feeder" if kind == "feed" else "Waiting for the feeder…"
+                self.assertEqual(pending, ("pending", "Sent", waiting))
                 self.assertNotEqual(final[0], pending[0])  # the spinner is the pending tone's
                 self.assertNotIn("…", final[2])
 

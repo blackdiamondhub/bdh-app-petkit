@@ -6,11 +6,13 @@
 <link rel="stylesheet" href="{% static 'petkit/app.css' %}">
 {% endblock %}
 {% block content %}
-<main class="pk" id="petkit-app" data-state-url="{% url 'petkit_state' %}"
+<main class="pk" id="petkit-app" data-state-url="{% url 'petkit_state' %}" data-feed-url="{% url 'petkit_feed' %}"
       data-command-url="{% url 'petkit_command_status' 'ID' %}">
+  {% csrf_token %}
   <h1 class="visually-hidden">PetKit</h1>
   {{ unconfirmed|json_script:"pk-unconfirmed" }}
   {{ paused|json_script:"pk-paused" }}
+  {{ not_allowed|json_script:"pk-not-allowed" }}
   <div class="pk-top"><span class="pk-muted" id="sync-label" role="status">Loading</span>
     <button class="pk-text-button" id="refresh" type="button">Refresh</button></div>
   <div class="pk-notice" id="notice" role="alert" hidden></div>
@@ -32,13 +34,13 @@
           <div><span>Desiccant</span><b id="desiccant">Unknown</b></div>
           <div id="today-fact" hidden><span>Today</span><b id="today-meals"></b></div>
         </div>
-        <section class="pk-feed" aria-labelledby="feed-heading">
+        <section class="pk-feed" id="feed-section" aria-labelledby="feed-heading" hidden>
           <div class="pk-feed-head"><h3 id="feed-heading">Feed now</h3><span class="pk-muted" id="portion-cups"></span></div>
           <div class="pk-chips" id="chips" role="radiogroup" aria-labelledby="feed-heading">
             {% for count in "12345" %}<button type="button" class="pk-chip" role="radio" aria-checked="false" tabindex="-1" data-portions="{{ count }}" disabled><b>{{ count }}</b><small></small></button>{% endfor %}
           </div>
           <p class="pk-note pk-why" id="feed-why" role="status" hidden><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i><span id="feed-why-text"></span></p>
-          <button type="button" id="feed-go" class="pk-button pk-feed-go" disabled><span class="pk-go-label">Feed 1 portion</span><span class="pk-go-sub" hidden></span></button>
+          <button type="button" id="feed-go" class="bdh-hold pk-feed-go" data-bdh-hold data-hold-variant="bar" data-hold-ms="3000" data-hold-pending="Sending" disabled><span class="lbl pk-go-label">Feed 1 portion</span><span class="sub pk-go-sub"></span></button>
           <div class="pk-result" id="result" role="status" aria-live="polite" hidden></div>
         </section>
       </article>

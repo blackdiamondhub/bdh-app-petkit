@@ -307,6 +307,7 @@ class FeedTests(ConnectorCase):
         self.assertEqual(len(self.vendor.writes), 1)
         self.clock[0] += 61
         self.hub.advance(130)
+        worker.sync_once()  # 0.4: the first feed's own record settles its in-flight lock
         third = self.feed(1, principal="guest")
         self.assertEqual(self.state(third), ("dispatched", None))
 
@@ -333,8 +334,8 @@ class FeedTests(ConnectorCase):
         self.assertEqual(self.harness.send(ref, self.hub.begin(res["command_id"], force=True))["result"],
                          "accepted")
         # With that store lost and the cooldown over, the hub's permit refuses it, and the
-        # claim is given back.
-        self.clock[0] += 200
+        # claim is given back. (0.4: past the observe window too, so the in-flight lock is over.)
+        self.clock[0] = self.hub.now() + 10_000
         with mock.patch.object(commands, "_store",
                                commands.ClaimStore(Path(self.harness._dir) / "lost.sqlite")):
             answer = self.harness.send(ref, self.hub.begin(res["command_id"], force=True))
@@ -658,6 +659,9 @@ class TransportTests(ConnectorCase):
                     self.assert_uncertain(res)
                     if control == "feed":
                         self.assertGreater(self.gate.left("123"), 0)
+                        # 0.4: an uncertain feed holds the in-flight lock to its observe window (on the
+                        # hub's clock); move the gate's test clock past it for the next case.
+                        self.clock[0] = self.hub.now() + 10_000
                     self.clock[0] += 200
                     self.hub.advance(130)
 

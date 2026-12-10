@@ -1,18 +1,26 @@
-"""The feeder's two-minute cooldown: one compare-and-set per feed, kept on disk.
+"""One feed in flight per feeder, and base ``feed``'s two-minute floor: compare-and-set on disk.
 
-Every principal (an admin's screen, a guest's, the hub itself) claims it
-atomically before the single vendor write, because the hub doesn't serialise
-feeds across principals. It lives in ``/data/.petkit/gate.sqlite3`` (the
-connector runs without Django), so it survives restarts.
+Every principal (an admin's screen, a guest's, the hub itself) claims the
+feeder atomically before the single vendor write, because the hub doesn't
+serialise feeds across principals or controls. It lives in
+``/data/.petkit/gate.sqlite3`` (the connector runs without Django), so it
+survives restarts.
 
-A new store starts with every feeder cooling down for two minutes from its
-creation. That covers the cutover from 0.2.x, whose own cooldown was in the
-app database: a feed made just before the upgrade can't be followed by a
-second one straight after it.
+A claim takes the feeder's **lock** until ``hold_until`` (the command's
+``observe_by``). The worker frees it early with :meth:`Gate.settle` when the
+feed's own dispensed record arrives; :meth:`Gate.release` frees it when the
+POST never started. Anything uncertain keeps it until ``hold_until``: a second
+feed can't follow a send that may have reached PetKit. ``gap`` adds base
+``feed``'s old floor on top (seconds since the last claim); the one-hold
+``petkit_feed`` claims with no gap.
 
-``release`` gives a claim back only after a refusal that sent nothing, and
-only while the gate still holds that claim's time: a later claim is never
-undone. An uncertain send keeps the cooldown.
+A settle or release only frees the claim it names: a later claim is never undone.
+
+Upgrades. A new store starts with every feeder inside the floor from its
+creation (the 0.2.x cutover). A 0.3.x store has no lock: on first start the
+last attempt it recorded becomes a held lock for that feed's observe window,
+counted from the attempt (:data:`LEGACY_HOLD`), so a feed sent just before the
+upgrade can't be followed by a one-hold feed straight after it.
 """
 
 import os
@@ -22,13 +30,18 @@ import time
 from pathlib import Path
 
 COOLDOWN = 120
+#: An attempt's observe window measured from its claim: base feed's ``within`` (180 s) plus the hub's
+#: longest send-by deadline (30 s) and its close grace (5 s). Never shorter than the real ``observe_by``.
+LEGACY_HOLD = 180 + 30 + 5
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS gate (
     device_id TEXT PRIMARY KEY,
     last_attempt REAL,
-    last_portions INTEGER
+    last_portions INTEGER,
+    locked_until REAL,
+    lock_at REAL
 );
 """
 
@@ -39,6 +52,23 @@ class GateError(Exception):
 
 def default_path():
     return Path(os.environ.get("BDH_DATA_DIR", "/data")) / ".petkit" / "gate.sqlite3"
+
+
+def _migrate(conn, now):
+    """A 0.3.x store: add the lock and hold each recent attempt for its window. Runs once, atomically."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(gate)")}
+        if "locked_until" not in columns:
+            conn.execute("ALTER TABLE gate ADD COLUMN locked_until REAL")
+            conn.execute("ALTER TABLE gate ADD COLUMN lock_at REAL")
+            conn.execute("UPDATE gate SET locked_until = last_attempt + ?, lock_at = last_attempt "
+                         "WHERE last_attempt IS NOT NULL AND last_attempt + ? > ?",
+                         (LEGACY_HOLD, LEGACY_HOLD, now))
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
 
 
 class Gate:
@@ -59,6 +89,7 @@ class Gate:
                             conn.executescript(_SCHEMA)
                             conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('created', ?)",
                                          (self.clock(),))
+                            _migrate(conn, self.clock())
                         finally:
                             conn.close()
                         self._ready = True
@@ -70,8 +101,20 @@ class Gate:
         row = conn.execute("SELECT v FROM meta WHERE k = 'created'").fetchone()
         return row[0] if row else 0.0
 
-    def claim(self, device_id):
-        """Take the cooldown for ``device_id``; ``(claimed_at, previous)`` or None when it's cooling down."""
+    def _write(self, sql, args):
+        conn = self._conn()
+        try:
+            conn.execute(sql, args)
+        except sqlite3.Error as exc:
+            raise GateError(type(exc).__name__) from None
+        finally:
+            conn.close()
+
+    def claim(self, device_id, *, hold_until=None, gap=COOLDOWN):
+        """Take ``device_id``: ``(claimed_at, previous)``, or None while a feed is in flight or inside ``gap``.
+
+        ``hold_until`` is when the lock lapses on its own (None: no lock, only the gap).
+        """
         conn = self._conn()
         try:
             now = self.clock()
@@ -82,9 +125,10 @@ class Gate:
                 previous = conn.execute("SELECT last_attempt FROM gate WHERE device_id = ?",
                                         (device_id,)).fetchone()[0]
                 won = conn.execute(
-                    "UPDATE gate SET last_attempt = ? WHERE device_id = ? "
-                    "AND (last_attempt IS NULL OR last_attempt <= ?)",
-                    (now, device_id, now - COOLDOWN)).rowcount == 1
+                    "UPDATE gate SET last_attempt = ?, locked_until = ?, lock_at = ? WHERE device_id = ? "
+                    "AND (locked_until IS NULL OR locked_until <= ?) "
+                    "AND (? <= 0 OR last_attempt IS NULL OR last_attempt <= ?)",
+                    (now, hold_until, now, device_id, now, gap, now - gap)).rowcount == 1
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
@@ -95,30 +139,48 @@ class Gate:
         finally:
             conn.close()
 
+    def settle(self, device_id, claim):
+        """The feed ``claim`` sent has settled (its own record): free the lock, if it's still that claim's."""
+        self._write("UPDATE gate SET locked_until = NULL WHERE device_id = ? AND lock_at = ?",
+                    (device_id, claim[0]))
+
     def release(self, device_id, claim):
-        """Give back ``claim`` (from :meth:`claim`) when nothing was sent and nobody claimed since."""
+        """Give back ``claim`` when nothing was sent: its lock, and its attempt time, if nobody claimed since."""
         claimed_at, previous = claim
         conn = self._conn()
         try:
-            conn.execute("UPDATE gate SET last_attempt = ? WHERE device_id = ? AND last_attempt = ?",
-                         (previous, device_id, claimed_at))
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("UPDATE gate SET locked_until = NULL WHERE device_id = ? AND lock_at = ?",
+                             (device_id, claimed_at))
+                conn.execute("UPDATE gate SET last_attempt = ? WHERE device_id = ? AND last_attempt = ?",
+                             (previous, device_id, claimed_at))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
         except sqlite3.Error as exc:
             raise GateError(type(exc).__name__) from None
         finally:
             conn.close()
+
+    def in_flight(self, device_id):
+        """True while a feed to ``device_id`` holds the lock."""
+        conn = self._conn()
+        try:
+            row = conn.execute("SELECT locked_until FROM gate WHERE device_id = ?", (device_id,)).fetchone()
+        except sqlite3.Error as exc:
+            raise GateError(type(exc).__name__) from None
+        finally:
+            conn.close()
+        return bool(row and row[0] is not None and row[0] > self.clock())
 
     def sent(self, device_id, portions):
         """Remember the amount actually sent: the page's default next time."""
-        conn = self._conn()
-        try:
-            conn.execute("UPDATE gate SET last_portions = ? WHERE device_id = ?", (portions, device_id))
-        except sqlite3.Error as exc:
-            raise GateError(type(exc).__name__) from None
-        finally:
-            conn.close()
+        self._write("UPDATE gate SET last_portions = ? WHERE device_id = ?", (portions, device_id))
 
     def left(self, device_id):
-        """Whole seconds until ``device_id`` takes another feed (0 when it can)."""
+        """Whole seconds until base ``feed``'s floor lets ``device_id`` take another feed (0 when it can)."""
         conn = self._conn()
         try:
             row = conn.execute("SELECT last_attempt FROM gate WHERE device_id = ?", (device_id,)).fetchone()

@@ -26,7 +26,7 @@ import time
 
 from bdh_sdk import appliances as ap
 
-from . import cloud, contract, reads, snapshot
+from . import cloud, contract, gate, reads, snapshot
 
 log = logging.getLogger(__name__)
 
@@ -50,12 +50,15 @@ LOGIN = ap.Signal("login_expired", "login_expired", ap.PROBLEM, True, "PetKit: s
                   )))
 
 
-def expect(device_id, cmd, record_id, key):
-    """``execute`` sent ``cmd``, and PetKit answered with ``record_id``: watch the feed log for it."""
+def expect(device_id, cmd, record_id, key, claim=None):
+    """``execute`` sent ``cmd``, and PetKit answered with ``record_id``: watch the feed log for it.
+
+    ``claim`` is the gate claim the send holds; the feed's own dispensed record frees it.
+    """
     with _pending_lock:
         _pending.setdefault(str(device_id), []).append(
             {"cmd": cmd, "record_id": str(record_id), "key": key, "until": cmd.observe_by,
-             "sent_at": time.time()})
+             "sent_at": time.time(), "claim": claim})
     poke()
 
 
@@ -97,6 +100,13 @@ def _settle(device, key, read_at):
         values = reads.values(device)
         at = reads.domain.fed_at(row, reads.domain.zone_from(device.get("zone")))
         values.update(last_fed_at=at, last_fed_portions=row.get("portions"))
+        # Its own record says it dispensed: the feed has settled, so the feeder is free again,
+        # whether or not the hub took this report.
+        if item.get("claim") is not None:
+            try:
+                gate.gate.settle(device["id"], item["claim"])
+            except gate.GateError:
+                log.warning("PetKit feed lock couldn't be freed; it lapses at the observe window")
         if _report(key, values, read_at, command=item["cmd"]):
             with _pending_lock:
                 items = _pending.get(device["id"]) or []

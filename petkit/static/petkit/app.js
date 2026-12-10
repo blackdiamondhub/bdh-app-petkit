@@ -3,19 +3,23 @@
   // Baseline: the Connect display's WebView (Chromium 134). Newer DOM/fetch APIs
   // are feature-tested so an older WebView degrades instead of throwing.
   //
-  // This page never sends anything to the feeder. Feeding and schedule changes go to
-  // the hub's own hold-to-confirm sheet (bdh.confirm); the hub checks who may do it,
-  // sends it through the connector once, and this page follows the hub's answer.
+  // This page never sends anything to the feeder. Feeding is one 3 s hold on Feed (bdh/hold.js): the
+  // shell mints a page ticket for exactly that feed, this app's backend hands it to the hub as
+  // petkit_feed, and the hub sends it through the connector once. Schedule changes go to the hub's
+  // own hold-to-confirm sheet (bdh.confirm). The page follows the hub's answer either way.
   const $ = (id) => document.getElementById(id);
   const message = (id, text) => { $(id).textContent = text; $(id).hidden = !text; };
   const portionsText = (count) => `${count} portion${count === 1 ? "" : "s"}`;
   const clock = (seconds) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   const WARN_ICON = '<svg class="pk-warn" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 21h20L12 3z" fill="currentColor"/><path d="M12 10v5M12 18v.01" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/></svg>';
-  // Within ten minutes the button counts down; past that it says when.
+  // Within ten minutes a retry time counts down; past that it says when.
   const COUNTDOWN = 600;
   function clear(element) { while (element.firstChild) element.removeChild(element.firstChild); }
-  // The hub's sheet is there only inside the hub (not on the app's own port).
+  // The hub's sheet and page tickets are there only inside the hub (not on the app's own port).
   const hasSheet = () => Boolean(window.bdh && window.bdh.embedded && typeof window.bdh.confirm === "function");
+  const hasTicket = () => Boolean(window.bdh && window.bdh.embedded && typeof window.bdh.ticket === "function");
+  const holds = () => (window.bdh && typeof window.bdh.hold === "function" ? window.bdh.hold : null);
+  const csrf = (document.querySelector("#petkit-app [name=csrfmiddlewaretoken]") || {}).value || "";
 
   // One id per tap, so a repeated message can't become a second feed at the hub.
   function newId() {
@@ -27,6 +31,17 @@
 
   async function request(url) {
     const response = await fetch(url, { credentials: "same-origin", cache: "no-store" });
+    if (!(response.headers.get("content-type") || "").includes("application/json")) {
+      throw new Error("The hub did not return a result.");
+    }
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Request failed.");
+    return result;
+  }
+  async function post(url, body) {
+    const response = await fetch(url, { method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: { "Content-Type": "application/json", "Accept": "application/json", "X-CSRFToken": csrf },
+      body: JSON.stringify(body) });
     if (!(response.headers.get("content-type") || "").includes("application/json")) {
       throw new Error("The hub did not return a result.");
     }
@@ -77,6 +92,10 @@
   // one the hub gives this person (views.PAUSED_GUEST / PAUSED_ADMIN). Feed then waits PAUSE_WAIT
   // before it can be tried again; no hub read says when the pause ends.
   const PAUSED = JSON.parse(document.getElementById("pk-paused").textContent);
+  // A refusal this person can't act on here (not allowed, a held update): an admin is told where to look.
+  const NOT_ALLOWED_TEXT = JSON.parse(document.getElementById("pk-not-allowed").textContent);
+  const NOT_ALLOWED = ["not_granted", "guest_not_allowed", "not_shared", "needs_ticket", "bad_ticket",
+    "needs_screen", "control_not_approved", "writes_disabled", "not_admitted", "unknown_control"];
   const PAUSE_WAIT = 60000;
   let pausedUntil = 0;
   function pauseFeed() { pausedUntil = Date.now() + PAUSE_WAIT; setTimeout(rerender, PAUSE_WAIT + 50); }
@@ -88,7 +107,7 @@
   const clearTimers = {};
   const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
   // The first words, until the hub's own answer comes back (views.PENDING has the same).
-  const SENDING = { feed: () => "Sending…", meal_save: () => "Saving…", meal_remove: () => "Removing…",
+  const SENDING = { feed: () => "Sending", meal_save: () => "Saving…", meal_remove: () => "Removing…",
     pause: (ctx) => `Pausing ${ctx.day}…`, resume: (ctx) => `Resuming ${ctx.day}…` };
   const latestIn = (slot) => mine.find((entry) => entry.slot === slot);
   const pending = (slot) => mine.some((entry) => entry.slot === slot && !entry.final);
@@ -162,16 +181,10 @@
     const choice = device && device.feed.choices.find((entry) => entry.portions === count);
     return choice ? choice.cups : null;
   };
-  // Seconds until the next feed is allowed: the hub's limits, and this feeder's own cooldown.
-  function waitFor(device) {
-    let at = device.next_feed_at || 0;
-    const local = device.feed.cooldown_seconds > 0 ? latest.now + device.feed.cooldown_seconds : 0;
-    at = Math.max(at, local);
-    return at ? Math.max(0, Math.ceil(at - now())) : 0;
-  }
   // Why the feed button can't feed right now: null when it can, else {line, cause}, the amber line
   // above the button ("" when the reason shows elsewhere, e.g. the notice at the top, or needs no words).
-  // The button itself never says why: it keeps "Feed N portions", dimmed.
+  // The button itself never says why: it keeps "Feed N portions", dimmed. There's no countdown: one
+  // feed in flight is the only limit, and the button is ready again as soon as it settles.
   function blocked() {
     if (!latest || latest.error) return { line: "" };
     const device = feeder();
@@ -180,25 +193,54 @@
       return { line: latest.is_admin ? "Connect this feeder in Settings → Connectors to feed from here." :
         "Feeding isn't available here right now." };
     }
-    if (noSheet || !hasSheet()) return { line: "Open PetKit from the home screen to feed." };
+    if (noSheet || !hasTicket() || !holds()) return { line: "Open on the hub to feed", cause: "shell" };
     if (asking) return { line: "" };
     if (Date.now() < pausedUntil) return { line: PAUSED, cause: "paused" };
     if (offline(device)) return { line: "The feeder is offline.", cause: "offline" };
-    const left = waitFor(device);
-    if (left > COUNTDOWN) return { line: `Feeding limit reached. Try again at ${atText(left)}.`, cause: "limit" };
-    if (left > 0) return { line: `Next feed in ${clock(left)}.`, cause: "too_soon" };
+    if (device.in_flight === true) return { line: "Waiting for the feeder", cause: "in_flight" };
     if (latest.stale) return { line: "" };
     if (!device.supported) return { line: "This feeder can't be fed from here." };
     if (device.feeding === true) return { line: "The feeder is feeding now.", cause: "busy" };
     if (!device.can_feed) return { line: "The feeder isn't ready to feed." };
     return null;
   }
+  // The feed a hold was started for: the feeder and amount on screen when the finger went down. A
+  // hold whose feeder or amount changes before it fills (a refresh, a switch) is cancelled, and a
+  // hold that fills sends exactly this, never what the page shows by then.
+  let holdFor = null;
+  let goLabel = null;
+  let flightShown = false;
+  function cancelHold() {
+    holdFor = null;
+    const hold = holds();
+    if (hold && typeof hold.cancel === "function") hold.cancel(go);
+  }
   function renderFeed() {
     const device = feeder();
+    // Feeding is an admin's: guests don't see Feed now at all.
+    const hidden = !(latest && latest.is_admin);
+    $("feed-section").hidden = hidden;
+    // With Feed now hidden the card ends after the facts: no divider, no space under it.
+    app.querySelector(".pk-facts").classList.toggle("pk-facts-last", hidden);
     const usable = Boolean(device && connected(device) && device.supported);
     // While this page's feed is open, the button and chips keep what was asked for, held.
-    const busy = pending("today");
-    if (device && !picked && !busy) chosen = device.feed.last_portions;
+    const open = pending("today");
+    if (device && !picked && !open && !asking) chosen = device.feed.last_portions;
+    // A feed already in flight when the page loads (another screen, a reload) looks exactly like
+    // this page's own sent-and-waiting state: spinner on the locked button, chips locked, and
+    // "Sent · Waiting for the feeder" under it. Never an amber line.
+    const first = blocked();
+    const flight = !open && Boolean(first && first.cause === "in_flight");
+    const busy = open || flight;
+    const box = $(SLOTS.today);
+    if (flight && (box.hidden || flightShown)) {
+      showResult("today", { tone: "pending", words: "Sent", detail: "Waiting for the feeder", cause: "in_flight" });
+      flightShown = true;
+    } else if (!flight && flightShown) {
+      flightShown = false;
+      if (!open) showResult("today", null);
+    }
+    if (holdFor && (!device || device.key !== holdFor.key || chosen !== holdFor.portions)) cancelHold();
     chips.forEach((chip) => {
       const count = Number(chip.dataset.portions);
       chip.setAttribute("aria-checked", String(count === chosen));
@@ -215,13 +257,24 @@
     // A pause is waiting, not a fault: the pause icon, the same amber.
     $("feed-why").querySelector("i").className =
       `fa-solid ${why && why.cause === "paused" ? "fa-circle-pause" : "fa-triangle-exclamation"}`;
-    go.querySelector(".pk-go-label").textContent = `Feed ${portionsText(chosen)}`;
-    const sub = go.querySelector(".pk-go-sub");
-    sub.textContent = cupsFor(device, chosen) || "";
-    sub.hidden = !sub.textContent;
+    // The idle label goes through the hold, which keeps it across its own states (and a change
+    // cancels a hold in progress). Only when it changes.
+    const label = `Feed ${portionsText(chosen)}`;
+    const sub = cupsFor(device, chosen) || "";
+    if (!goLabel || goLabel.label !== label || goLabel.sub !== sub) {
+      const hold = holds();
+      if (hold && typeof hold.label === "function") hold.label(go, label, sub);
+      else {
+        go.querySelector(".pk-go-label").textContent = label;
+        go.querySelector(".pk-go-sub").textContent = sub;
+      }
+      goLabel = { label, sub };
+    }
+    // Outside the hub there's nothing to hold: the line says where to feed instead.
+    go.hidden = Boolean(why && why.cause === "shell");
     go.disabled = Boolean(why) || busy || asking;
     go.classList.toggle("pk-busy", busy);
-    go.setAttribute("aria-busy", String(busy));
+    if (!asking) go.setAttribute("aria-busy", String(busy));
   }
   function choose(count, focus) {
     if (asking || pending("today")) return;
@@ -284,7 +337,6 @@
         const res = await request(statusUrl(entry));
         const was = JSON.stringify(entry.text);
         const text = { ...res.text, cause: causeOf(entry, res), at: res.at };
-        if (res.final && text.cause && entry.kind === "feed") await withTime(entry, text);
         entry.text = text;
         entry.final = res.final;
         entry.at = res.at || entry.at;
@@ -318,14 +370,6 @@
     if (res.reason === "offline" || res.reason === "busy" || res.reason === "paused") return res.reason;
     if (entry.kind !== "feed") return null;
     return { rate_limited: "too_soon", cap_reached: "limit" }[res.reason] || null;
-  }
-  // A feed turned away as too soon or over the limit: once the page knows when it can feed
-  // again, the result says it ("Try again in 1:01." / "Try again at 3:36 AM.").
-  async function withTime(entry, text) {
-    await refresh();
-    const device = latest && latest.feeders.find((item) => item.key === entry.key);
-    const left = device ? waitFor(device) : 0;
-    if (left > 0) Object.assign(text, retryText("feed", left));
   }
   function retryText(kind, left) {
     const limit = left > COUNTDOWN;
@@ -380,11 +424,51 @@
       rerender();
     }
   }
-  go.addEventListener("click", () => {
+  // A feed is one 3 s hold. The hold is bound to the feeder and amount on screen when it started
+  // (holdFor); when it fills, the shell mints a page ticket for exactly that feed and this app's
+  // backend sends it as petkit_feed. Then the page follows the hub's answer like any command.
+  go.addEventListener("bdh:holdstart", () => {
     const device = feeder();
-    if (blocked() || pending("today") || !device) return;
-    ask(device, "feed", chosen, "feed", "today", { portions: chosen, ctx: { amount: cupsFor(device, chosen) || "" } });
+    holdFor = device ? { key: device.key, portions: chosen } : null;
   });
+  go.addEventListener("bdh:holdcancel", () => { holdFor = null; });
+  async function onHold() {
+    const want = holdFor;
+    holdFor = null;
+    const device = feeder();
+    if (!want || !device || device.key !== want.key || chosen !== want.portions) return "idle";
+    if (blocked() || pending("today") || asking) return "idle";
+    asking = true;
+    showResult("today", null);
+    const before = JSON.parse(JSON.stringify(device));
+    const ctx = { amount: cupsFor(device, want.portions) || "" };
+    try {
+      const rid = newId();
+      const minted = await window.bdh.ticket({ key: want.key, control: "petkit_feed", value: want.portions, request_id: rid });
+      const res = await post(app.dataset.feedUrl, { key: want.key, portions: want.portions,
+        request_id: minted.request_id || rid, bdh_ticket: minted.ticket });
+      held.today = before;
+      const entry = { command_id: res.command_id, key: want.key, kind: "feed", slot: "today", at: now(),
+        final: Boolean(res.final), portions: want.portions, ctx };
+      entry.text = res.text || { tone: "pending", words: SENDING.feed(ctx), detail: "" };
+      if (res.state === "refused" && res.reason === "paused") pauseFeed();
+      mine.unshift(entry);
+      showResult("today", entry.text);
+      if (entry.command_id && !entry.final) follow(entry);
+      else refresh();
+    } catch (error) {
+      const code = error && error.code;
+      if (NOT_ALLOWED.includes(code)) showResult("today", { tone: "bad", words: "Not sent", detail: NOT_ALLOWED_TEXT });
+      else if (error && !code) showResult("today", notConfirmed("feed", ctx));
+      else sheetError(error, "feed", "today", ctx);
+    } finally {
+      asking = false;
+      rerender();
+      // The hold marks itself idle once this returns (dropping its aria-busy): put the page's back.
+      setTimeout(rerender, 0);
+    }
+    return "idle";
+  }
 
   function canEdit() {
     const device = feeder();
@@ -638,7 +722,12 @@
   $("schedule-day").addEventListener("change", renderSchedule);
   $("refresh").addEventListener("click", refresh);
   // The SDK's scripts load after this one (end of <body>).
-  document.addEventListener("DOMContentLoaded", renderFeed);
+  document.addEventListener("DOMContentLoaded", () => {
+    const hold = holds();
+    if (hold) hold(go, onHold);
+    goLabel = null;
+    renderFeed();
+  });
   refresh();
   setInterval(renderFeed, 1000);
   setInterval(() => { if (!document.hidden) refresh(); }, 15000);
