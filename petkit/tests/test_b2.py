@@ -7,7 +7,7 @@ logged as a remote record with no name. Its manual-feed POST answered ``None`` (
 
 import logging
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -71,19 +71,41 @@ class PlannedMealTests(SimpleTestCase):
         self.assertEqual(domain.UPCOMING, "Later today")
         self.assertEqual(shown[(DAY, "16:16", "Feeding")], domain.DISPENSED)
 
-    def test_once_its_time_passes_with_no_result_it_is_unconfirmed(self):
-        shown = outcomes(domain.live(mi_device(), now=at(17, 30)))
-        self.assertEqual(shown[(DAY, "17:22", "Dinner")], domain.UNCONFIRMED)
+    def test_once_its_time_passes_with_no_result_it_is_due_then_not_recorded(self):
+        for now, word in ((at(17, 22), domain.DUE), (at(17, 30), domain.DUE), (at(17, 37), domain.DUE),
+                          (at(17, 38), domain.NOT_RECORDED), (at(23, 0), domain.NOT_RECORDED)):
+            with self.subTest(now=now):
+                shown = outcomes(domain.live(mi_device(), now=now))
+                self.assertEqual(shown[(DAY, "17:22", "Dinner")], word)
+        self.assertEqual((domain.DUE, domain.NOT_RECORDED), ("Due", "Not recorded"))
 
-    def test_a_row_saved_while_upcoming_turns_unconfirmed_when_read_later(self):
-        # The snapshot and the week store keep rows as described: "Later today" must not stick.
+    def test_a_planned_meal_is_never_unconfirmed(self):
+        for minutes in range(0, 24 * 60 * 2, 7):
+            now = at(0, 0) + timedelta(minutes=minutes)
+            with self.subTest(now=now):
+                shown = outcomes(domain.live(mi_device(), now=now))
+                self.assertNotEqual(shown[(DAY, "17:22", "Dinner")], domain.UNCONFIRMED)
+
+    def test_a_row_saved_while_upcoming_is_reworded_when_read_later(self):
+        # The snapshot and the week store keep rows as described: no word may stick.
         saved = domain.live(mi_device(), now=at(16, 40))
         shown = outcomes(domain.live(saved, now=at(17, 30)))
-        self.assertEqual(shown[(DAY, "17:22", "Dinner")], domain.UNCONFIRMED)
+        self.assertEqual(shown[(DAY, "17:22", "Dinner")], domain.DUE)
+        shown = outcomes(domain.live(domain.live(saved, now=at(17, 30)), now=at(18, 0)))
+        self.assertEqual(shown[(DAY, "17:22", "Dinner")], domain.NOT_RECORDED)
 
-    def test_a_past_days_unresolved_meal_is_never_later_today(self):
+    def test_a_past_days_unresolved_meal_is_not_recorded(self):
         shown = outcomes(domain.live(mi_device(), now=at(8, 0, day=11)))
-        self.assertEqual(shown[(DAY, "17:22", "Dinner")], domain.UNCONFIRMED)
+        self.assertEqual(shown[(DAY, "17:22", "Dinner")], domain.NOT_RECORDED)
+
+    def test_an_unresolved_remote_feed_stays_unconfirmed(self):
+        items = [{"id": "r", "name": None, "time": REMOTE_AT, "amount": 10, "src": 3}]
+        shown = outcomes(domain.live(mi_device(items=items), now=at(17, 0)))
+        self.assertEqual(shown[(DAY, "16:16", "Feeding")], domain.UNCONFIRMED)
+
+    def test_due_and_not_recorded_meals_dont_count_as_done(self):
+        for now in (at(17, 30), at(18, 0)):
+            self.assertEqual(domain.live(mi_device(), now=now)["today"], {"done": 0, "planned": 1})
 
     def test_only_unresolved_rows_turn_later_today(self):
         items = [{"id": "c", "name": "Dinner", "time": DINNER, "amount": 50, "src": 1, "status": 1},
@@ -159,7 +181,7 @@ class RefusalWordTests(SimpleTestCase):
                            admin=True, final=True)
         self.assertEqual(text, {"tone": "warn", "words": "Not available",
                                 "detail": "Feeding needs “Allow control” for Fresh Element Solo in "
-                                          "Settings → Connectors."})
+                                          "Settings\u00a0→\u00a0Connectors."})
 
     def test_a_guest_gets_the_grey_line_only(self):
         text = views.words("feed", "refused", "control_not_approved", 1, {"feeder": "Fresh Element Solo"},
@@ -210,8 +232,32 @@ class MatchWindowTests(SimpleTestCase):
         row = {"date": DAY, "time": "16:16", "source": "Remote", "outcome": domain.DISPENSED, "portions": 1,
                "name": "Feeding", "record_id": "mi-remote"}
         self.assertIs(worker._match(item, [row], PT, set()), row)
-        old = {**row, "time": "16:13", "record_id": "older"}
-        self.assertIsNone(worker._match(item, [old], PT, set()))
         self.assertIsNone(worker._match(item, [row], PT, {history.row_key(row)}))
-        self.assertGreater(worker.MATCH_SLACK_S, 60)
-        self.assertLess(worker.MATCH_SLACK_S, 180)
+        self.assertEqual(worker.MEASURED_SKEW_S, 0)
+
+    def test_a_record_a_minute_before_the_send_is_never_the_feeds(self):
+        from petkit.connector import worker
+
+        sent = at(16, 16).timestamp()  # 4:16:00 pm exactly
+        item = {"record_id": None, "portions": 1, "sent_at": sent, "before": frozenset()}
+        row = {"date": DAY, "time": "16:15", "source": "Remote", "outcome": domain.DISPENSED, "portions": 1,
+               "name": "Feeding", "record_id": "phone"}
+        self.assertIsNone(worker._match(item, [row], PT, set()))
+
+    def test_two_same_amount_records_at_once_take_the_first(self):
+        from petkit.connector import worker
+
+        item = {"record_id": None, "portions": 1, "sent_at": at(16, 16).timestamp(), "before": frozenset()}
+        ours = {"date": DAY, "time": "16:16", "source": "Remote", "outcome": domain.DISPENSED, "portions": 1,
+                "name": "Feeding", "record_id": "bdh"}
+        phone = {**ours, "time": "16:17", "record_id": "phone"}
+        self.assertIs(worker._match(item, [phone, ours], PT, set()), ours)
+
+    def test_a_different_amount_phone_feed_leaves_ours_matched(self):
+        from petkit.connector import worker
+
+        item = {"record_id": None, "portions": 1, "sent_at": at(16, 16).timestamp(), "before": frozenset()}
+        ours = {"date": DAY, "time": "16:16", "source": "Remote", "outcome": domain.DISPENSED, "portions": 1,
+                "name": "Feeding", "record_id": "bdh"}
+        phone = {**ours, "time": "16:17", "record_id": "phone", "portions": 2}
+        self.assertIs(worker._match(item, [phone, ours], PT, set()), ours)

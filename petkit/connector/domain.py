@@ -20,6 +20,13 @@ DISPENSED = "Dispensed"
 UNCONFIRMED = "Unconfirmed"
 #: A meal later today that PetKit has logged but not run yet (UX: grey "Later today", never "Unconfirmed").
 UPCOMING = "Later today"
+#: A planned meal just past its time with no result yet (UX: grey "Due", for DUE_MINUTES), then grey
+#: "Not recorded". Neither counts in "Today N of M".
+DUE = "Due"
+NOT_RECORDED = "Not recorded"
+DUE_MINUTES = 15
+#: Outcomes that are only a reading of "no result yet": re-worded every time the history is read.
+UNRESOLVED = frozenset({UNCONFIRMED, UPCOMING, DUE, NOT_RECORDED})
 DAY_NAMES = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
 ITEM_KEYS = frozenset({
     "amount", "amount1", "amount2", "deviceId", "deviceType", "id", "name", "petAmount", "time",
@@ -371,18 +378,23 @@ def last_fed(device):
 
 
 def upcoming(history, zone, now):
-    """``history`` with today's not-yet-due, unresolved rows marked :data:`UPCOMING`, not unconfirmed.
+    """``history`` with unresolved rows worded by time: a planned meal is never "Unconfirmed".
 
-    Applied when read, and reversible: a snapshot or stored row already marked upcoming turns back to
-    "Unconfirmed" once its time (or its day) passes with no result.
+    A row with no result yet is :data:`UPCOMING` before its time. A planned (``Schedule``) meal is then
+    :data:`DUE` for :data:`DUE_MINUTES` after its time and :data:`NOT_RECORDED` after that (or on a past
+    day). Other sources keep "Unconfirmed" once their time passes. Applied when read, and reversible:
+    a snapshot or stored row keeps the word it was described with, so every word is worked out again.
     """
-    today, clock = now.strftime("%Y%m%d"), now.strftime("%H:%M")
-
     def mark(row):
-        if row.get("outcome") not in (UNCONFIRMED, UPCOMING):
+        if row.get("outcome") not in UNRESOLVED:
             return row
-        later = row.get("date") == today and len(row.get("time") or "") == 5 and row["time"] > clock
-        return {**row, "outcome": UPCOMING if later else UNCONFIRMED}
+        at = fed_at(row, zone)
+        if at is not None and at > now.timestamp():
+            return {**row, "outcome": UPCOMING}
+        if row.get("source") != "Schedule":
+            return {**row, "outcome": UNCONFIRMED}
+        due = at is not None and now.timestamp() - at <= DUE_MINUTES * 60
+        return {**row, "outcome": DUE if due else NOT_RECORDED}
 
     return [mark(row) for row in history]
 

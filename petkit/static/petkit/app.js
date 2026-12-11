@@ -54,6 +54,8 @@
   if (!app) return;
   let latest = null;
   let selected = null;
+  // The Schedule day was picked by hand: render() stops moving it to today.
+  let dayPicked = false;
   let loading = false;
   let again = false;
   let requested = 0;
@@ -102,8 +104,13 @@
   const NOT_APPROVED = JSON.parse(document.getElementById("pk-not-approved").textContent);
   const notApproved = (device, kind = "feed") => {
     const text = NOT_APPROVED[kind === "feed" ? "feed" : "other"];
-    return { ...text, detail: text.detail.replace("{feeder}", (device && device.name) || "the feeder") };
+    if (kind === "feed" && device && device.key) refusedHere[device.key] = true;
+    return { ...text, detail: text.detail.replace("{feeder}", (device && device.name) || "the feeder"),
+      cause: kind === "feed" ? "not_approved" : undefined };
   };
+  // Feeders the hub turned a feed away from for want of Allow control: Feed stays off and the chips dim,
+  // and the "Not available" line stays, until the page reloads (nothing on the page learns it changed).
+  const refusedHere = {};
   const PAUSE_WAIT = 60000;
   let pausedUntil = 0;
   function pauseFeed() { pausedUntil = Date.now() + PAUSE_WAIT; setTimeout(rerender, PAUSE_WAIT + 50); }
@@ -203,6 +210,8 @@
     }
     if (noSheet || !hasTicket() || !holds()) return { line: "Open on the hub to feed", cause: "shell" };
     if (asking) return { line: "" };
+    // The result line under the button already says it (and stays): no amber line above too.
+    if (refusedHere[device.key]) return { line: "", cause: "not_approved" };
     if (Date.now() < pausedUntil) return { line: PAUSED, cause: "paused" };
     if (offline(device)) return { line: "The feeder is offline.", cause: "offline" };
     if (device.in_flight === true) return { line: "Waiting for the feeder", cause: "in_flight" };
@@ -253,7 +262,7 @@
       const count = Number(chip.dataset.portions);
       chip.setAttribute("aria-checked", String(count === chosen));
       chip.tabIndex = count === chosen ? 0 : -1;
-      chip.disabled = !usable || asking || busy;
+      chip.disabled = !usable || asking || busy || Boolean(device && refusedHere[device.key]);
       chip.querySelector("small").textContent = cupsFor(device, count) || "";
     });
     $("portion-cups").textContent = device && device.feed.portion_cups ? `1 portion = ${device.feed.portion_cups}` : "";
@@ -324,7 +333,7 @@
     }
     if (detail) box.appendChild(node("span", ` ${detail}`, "pk-detail"));
     box.hidden = false;
-    if (text.tone === "warn" || text.tone === "bad") {
+    if ((text.tone === "warn" || text.tone === "bad") && text.cause !== "not_approved") {
       clearTimers[slot] = setTimeout(() => { showResult(slot, null); renderFeed(); }, CLEAR_AFTER);
     }
   }
@@ -381,6 +390,10 @@
     if (res.state !== "refused") return null;
     if (res.reason === "offline" || res.reason === "busy" || res.reason === "paused") return res.reason;
     if (entry.kind !== "feed") return null;
+    if (res.reason === "control_not_approved") {
+      refusedHere[entry.key] = true;
+      return "not_approved";
+    }
     return { rate_limited: "too_soon", cap_reached: "limit" }[res.reason] || null;
   }
   function retryText(kind, left) {
@@ -468,6 +481,10 @@
       const entry = { command_id: res.command_id, key: want.key, kind: "feed", slot: "today", at: now(),
         final: Boolean(res.final), portions: want.portions, ctx };
       entry.text = res.text || { tone: "pending", words: SENDING.feed(ctx), detail: "" };
+      if (res.state === "refused" && res.reason === "control_not_approved") {
+        refusedHere[want.key] = true;
+        entry.text = { ...entry.text, cause: "not_approved" };
+      }
       if (res.state === "refused" && res.reason === "paused") pauseFeed();
       mine.unshift(entry);
       showResult("today", entry.text);
@@ -647,6 +664,9 @@
     renderSwitcher();
     renderDevice();
     renderFeed();
+    // The Schedule tab opens on today's day in the feeder's zone, until a day is picked.
+    const shownDevice = feeder();
+    if (!dayPicked && shownDevice && shownDevice.weekday) $("schedule-day").value = String(shownDevice.weekday);
     renderSchedule();
     renderRecords();
   }
@@ -737,7 +757,7 @@
     showAll(null);
     render();
   });
-  $("schedule-day").addEventListener("change", renderSchedule);
+  $("schedule-day").addEventListener("change", () => { dayPicked = true; renderSchedule(); });
   $("refresh").addEventListener("click", refresh);
   // The SDK's scripts load after this one (end of <body>).
   document.addEventListener("DOMContentLoaded", () => {

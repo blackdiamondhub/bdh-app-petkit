@@ -8,10 +8,11 @@ A feed ``execute`` sent is *pending* until PetKit's feed log shows its
 dispensed record, and only that record is reported with ``command=cmd`` (the
 hub's "Fed"). When PetKit answered the request with a record id, that id is
 the match. Some feeders (the Fresh Element Solo) answer with none; then the
-match is the first dispensed *remote* record of the same amount, logged at or
-after the send (less :data:`MATCH_SLACK_S`: the log keeps whole minutes in the
-feeder's zone), that wasn't in the log when the feed was sent and that no
-other feed has claimed. A scheduled meal or a feed from the feeder's button
+match is the first dispensed *remote* record of the same amount, logged in or
+after the send's minute (the log keeps whole minutes in the feeder's zone;
+:data:`MEASURED_SKEW_S` allows nothing more), that wasn't in the log when the
+feed was sent and that no other feed has claimed. A
+scheduled meal or a feed from the feeder's button
 never counts. Without a match the hub times the command out ("Not
 confirmed"). While a feed is pending the poll runs every
 :data:`FAST_POLL_S` seconds, so "Fed" shows soon after it lands.
@@ -40,9 +41,10 @@ APP_ID = "petkit"
 TYPE = "pet_feeder/1"
 POLL_S = 120
 FAST_POLL_S = 8
-#: A record's log time is a whole minute (and the feeder's clock may be a little off): how far before
-#: the send a record matched without an id may be timed.
-MATCH_SLACK_S = 90
+#: How far a record's log time may be before the send. The log keeps whole minutes, so a record is
+#: matched from the start of the send's minute. No extra skew allowance: the one measured MI feed
+#: (2026-12-10, sent 4:16 pm) was logged in its own minute, 16:16; nothing measured supports more.
+MEASURED_SKEW_S = 0
 REMOTE = "Remote"
 # Feeds pending a matching record, by PetKit device id: [{"cmd", "record_id", "key", "until", ...}].
 _pending = {}
@@ -81,16 +83,22 @@ def expect(device_id, cmd, record_id, key, claim=None, portions=None, sent_at=No
 
 
 def _match(item, rows, zone, taken):
-    """The log row that is ``item``'s feed, or None. ``taken``: row keys other feeds already have."""
+    """The log row that is ``item``'s feed, or None. ``taken``: row keys other feeds already have.
+
+    Without a record id, it's the first (oldest) dispensed remote record of the same amount, new since
+    the send and timed in or after the send's minute, that no other feed has claimed. Two such records at
+    once (say a phone-app feed of the same amount): the first is taken (Stefan: not worth more).
+    """
     if item["record_id"]:
         return next((row for row in rows if row.get("record_id") == item["record_id"]), None)
+    earliest = item["sent_at"] // 60 * 60 - MEASURED_SKEW_S
     for row in sorted(rows, key=lambda r: (r.get("date") or "", r.get("time") or "")):  # oldest first
         rkey = history.row_key(row)
         if (rkey in taken or rkey in item["before"] or row.get("source") != REMOTE
                 or row.get("outcome") != reads.domain.DISPENSED or row.get("portions") != item["portions"]):
             continue
         at = reads.domain.fed_at(row, zone)
-        if at is not None and at >= item["sent_at"] - MATCH_SLACK_S:
+        if at is not None and at >= earliest:
             return row
     return None
 

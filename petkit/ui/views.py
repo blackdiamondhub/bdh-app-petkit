@@ -109,8 +109,10 @@ NOT_ALLOWED_ADMIN = f"{NOT_ALLOWED_DETAIL} Check PetKit's permissions in {reads.
 # row in Settings → Connectors (hub /appliances/connectors/#control-<key>); an app page can't link there (the
 # hub shell navigates apps only to "/" and /apps/…), so the admin is told where. A guest can't act on it.
 NOT_APPROVED_HEAD = "Not available"
-NOT_APPROVED_ADMIN = {"feed": "Feeding needs “Allow control” for {feeder} in Settings → Connectors.",
-                      None: "Changes need “Allow control” for {feeder} in Settings → Connectors."}
+# The path never breaks across lines (UX): no-break spaces around the arrow.
+CONNECTORS_PATH = "Settings\u00a0→\u00a0Connectors"
+NOT_APPROVED_ADMIN = {"feed": f"Feeding needs “Allow control” for {{feeder}} in {CONNECTORS_PATH}.",
+                      None: f"Changes need “Allow control” for {{feeder}} in {CONNECTORS_PATH}."}
 NOT_APPROVED_GUEST = "Feeding isn't available right now."
 NOT_DONE_DETAIL = "The feeder couldn't do it. Try again."
 REPLACED = ("neutral", "Replaced", "A newer request took its place.")
