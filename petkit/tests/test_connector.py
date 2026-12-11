@@ -368,6 +368,45 @@ class FeedTests(ConnectorCase):
         rows = reads.status()["feeders"][0]["history"]
         self.assertEqual(sorted(r["record_id"] for r in rows), ["t1", "y1"])
 
+    def test_the_same_record_id_on_different_days_keeps_both_rows(self):
+        # Live MI, 2026-12-11: PetKit's ids are per day, and today's planned Dinner (s62520) took the
+        # place of yesterday's dispensed one. Both days' rows stay, through every read.
+        today = datetime.now(ZONE).strftime("%Y%m%d")
+        yesterday = (datetime.now(ZONE) - timedelta(days=1)).strftime("%Y%m%d")
+        self.cloud.records = [record("s62520", 62520, src=1, day=yesterday)]
+        worker.sync_once()
+        self.cloud.records = [record("s62520", 62520, src=1, dispensed=False)]
+        worker.sync_once()
+        worker.sync_once()
+        rows = reads.status()["feeders"][0]["history"]
+        self.assertEqual(sorted((r["date"], r["record_id"]) for r in rows),
+                         [(yesterday, "s62520"), (today, "s62520")])
+
+    def test_a_feeds_record_id_on_another_day_is_never_its_record(self):
+        # PetKit answers "f1"; yesterday's log (kept by the app) has an "f1" too (ids repeat by time of
+        # day). That one is never this feed's: only today's own "f1" makes it Fed.
+        yesterday = (datetime.now(ZONE) - timedelta(days=1)).strftime("%Y%m%d")
+        self.cloud.records = [record("f1", 30060, 20, day=yesterday)]
+        worker.sync_once()
+        self.cloud.records, self.cloud.dispense = [], False
+        res = self.feed(2)
+        worker.sync_once()
+        self.assertEqual(self.state(res), ("dispatched", None))
+        self.assertTrue(self.gate.in_flight("123"))
+        self.cloud.records.append(record("f1", 30060, 20))
+        worker.sync_once()
+        self.assertEqual(self.state(res), ("observed", None))
+
+    def test_a_feed_with_no_id_takes_todays_record_even_if_yesterdays_was_claimed_under_its_id(self):
+        # The MI feeder answers no id; its log record "log1" today is the feed's, though a feed
+        # yesterday was matched to that day's "log1" (the claims outlive the day).
+        yesterday = (datetime.now(ZONE) - timedelta(days=1)).strftime("%Y%m%d")
+        worker._claimed.setdefault("123", {})[history.row_key({"date": yesterday, "record_id": "log1"})] = -1
+        self.cloud.feed_answer = None
+        res = self.feed(2)  # the fake logs it today as "log1"
+        worker.sync_once()
+        self.assertEqual(self.state(res), ("observed", None))
+
     def test_a_feeder_that_cant_feed_refuses_without_writing_and_gives_the_cooldown_back(self):
         cases = (
             ({"pim": 0}, "d4", "offline"),

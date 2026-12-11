@@ -30,6 +30,7 @@ import logging
 import os
 import threading
 import time
+from datetime import datetime
 
 from bdh_sdk import appliances as ap
 
@@ -90,7 +91,11 @@ def _match(item, rows, zone, taken):
     once (say a phone-app feed of the same amount): the first is taken (Stefan: not worth more).
     """
     if item["record_id"]:
-        return next((row for row in rows if row.get("record_id") == item["record_id"]), None)
+        # Ids repeat from day to day (``r<seconds of day>-N``) and ``rows`` is the kept week: only a
+        # record from the send's own day on is this feed's.
+        sent_day = datetime.fromtimestamp(item["sent_at"], zone).strftime("%Y%m%d")
+        return next((row for row in rows if row.get("record_id") == item["record_id"]
+                     and (row.get("date") or "") >= sent_day), None)
     earliest = item["sent_at"] // 60 * 60 - MEASURED_SKEW_S
     for row in sorted(rows, key=lambda r: (r.get("date") or "", r.get("time") or "")):  # oldest first
         rkey = history.row_key(row)

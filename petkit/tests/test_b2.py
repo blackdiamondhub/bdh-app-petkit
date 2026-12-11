@@ -5,7 +5,9 @@ Solo (``d4``) with one Dinner at 17:22 for 5 portions every day, and Stefan's 4:
 logged as a remote record with no name. Its manual-feed POST answered ``None`` (no record id).
 """
 
+import json
 import logging
+import sqlite3
 import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -154,6 +156,39 @@ class WeekTests(SimpleTestCase):
         self.store.merge("123", self.rows(record_id=None), at(16, 20))
         week = self.store.merge("123", self.rows(record_id=None), at(16, 30))
         self.assertEqual(len(week), 1)
+
+    def test_the_same_record_id_on_different_days_keeps_both_rows(self):
+        # PetKit's ids are per day: MI's scheduled Dinner is "s62520" every day (live, 2026-12-11: today's
+        # "Later today" Dinner replaced yesterday's dispensed one). Every kind of id, each its own row.
+        for record_id, source in (("s62520", "Schedule"), ("r58560-1", "Remote")):
+            with self.subTest(record_id):
+                self.setUp()
+                self.store.merge("123", self.rows(day="20261210", record_id=record_id, source=source), at(18, 0))
+                week = self.store.merge("123", self.rows(day="20261211", record_id=record_id, source=source,
+                                                         outcome=domain.UPCOMING), at(16, 10, day=11))
+                self.assertEqual([(r["date"], r["outcome"]) for r in week],
+                                 [("20261211", domain.UPCOMING), ("20261210", domain.DISPENSED)])
+                # Read again: still one row a day.
+                week = self.store.merge("123", self.rows(day="20261211", record_id=record_id, source=source),
+                                        at(18, 0, day=11))
+                self.assertEqual([(r["date"], r["outcome"]) for r in week],
+                                 [("20261211", domain.DISPENSED), ("20261210", domain.DISPENSED)])
+
+    def test_rows_kept_under_0_4_0b2s_key_are_rekeyed_never_shown_twice(self):
+        old = self.rows(day="20261210", record_id="s62520")[0]
+        conn = sqlite3.connect(self.path)
+        try:
+            conn.executescript(history._SCHEMA)
+            with conn:
+                conn.execute("INSERT INTO rows (device_id, rkey, date, time, row) VALUES (?, ?, ?, ?, ?)",
+                             ("123", "id:s62520", old["date"], old["time"], json.dumps(old, sort_keys=True)))
+        finally:
+            conn.close()
+        store = history.History(self.path)  # 0.4.0b3 opens 0.4.0b2's store
+        week = store.merge("123", [old], at(16, 20))  # the same row read again
+        self.assertEqual(len(week), 1)
+        week = store.merge("123", self.rows(day="20261211", record_id="s62520"), at(16, 20, day=11))
+        self.assertEqual([r["date"] for r in week], ["20261211", "20261210"])
 
     def test_feeders_never_share_a_week(self):
         self.store.merge("123", self.rows(), at(16, 20))

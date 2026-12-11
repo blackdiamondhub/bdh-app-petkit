@@ -2,7 +2,7 @@
 
 PetKit's log read covers only the feeder's today. Each poll's rows are kept in
 ``/data/.petkit/history.sqlite3`` (the connector runs without Django), deduped by
-PetKit's record id (or, without one, by day, time, name and source), with a
+the day and PetKit's record id (or, without one, by day, time, name and source), with a
 newer read of a row replacing the older one. Days before the last
 :data:`DAYS` (the feeder's today and the six before it) are pruned. A store
 that can't be used costs only the past days: the poll's own rows still show.
@@ -39,10 +39,20 @@ def default_path():
 
 
 def row_key(row):
-    """PetKit's record id when it has one; otherwise what the row says it was."""
+    """The row's day and PetKit's record id when it has one; otherwise what the row says it was.
+
+    PetKit's record ids are only unique within a day: a scheduled meal is ``s<seconds of day>`` every
+    day and a remote feed ``r<seconds of day>-N``. Keyed on the id alone, today's Dinner replaced
+    yesterday's.
+    """
     if row.get("record_id"):
-        return f"id:{row['record_id']}"
+        return f"rec:{row.get('date') or ''}:{row['record_id']}"
     return "at:" + "|".join(str(row.get(k) or "") for k in ("date", "time", "name", "source"))
+
+
+# 0.4.0b2 keyed rows ``id:<record id>`` (no day). Each kept row has its own day, so it's re-keyed in
+# place; a row an older key already overwrote is gone and can't be brought back.
+_REKEY = "UPDATE OR REPLACE rows SET rkey = 'rec:' || date || ':' || substr(rkey, 4) WHERE rkey LIKE 'id:%'"
 
 
 def newest_first(rows):
@@ -61,6 +71,8 @@ class History:
             conn = sqlite3.connect(self.path, timeout=5)
             try:
                 conn.executescript(_SCHEMA)
+                with conn:
+                    conn.execute(_REKEY)
             finally:
                 conn.close()
             self._ready = True
