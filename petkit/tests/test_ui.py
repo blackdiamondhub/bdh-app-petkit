@@ -135,6 +135,10 @@ class BrowserTests(StaticLiveServerTestCase):
         self.page.wait_for_function("document.getElementById('sync-label').textContent !== 'Loading'")
         if shell:
             self.page.evaluate(SHELL)
+            # SHELL's refresh is what shows Feed now with the shell in place (until it lands, the
+            # page still says "Open on the hub to feed" and #feed-go is hidden). Its ``finally``
+            # re-enables Refresh only after that render, so wait for it, not for a fixed time.
+            self.page.wait_for_function("!document.getElementById('refresh').disabled")
         if tab:
             self.page.click(f"#tab-{tab}")
         self.page.wait_for_timeout(300)
