@@ -107,7 +107,7 @@ def execute(appliance, cmd):
             pass
         from . import worker
         if record_id:
-            worker.expect(pin[1], cmd, record_id, appliance.key, claim=state["claim"])
+            worker.expect(pin[1], cmd, record_id, appliance.key, claim=state["claim"], sent_at=state.get("post_at"))
         else:
             # Some feeders (the Fresh Element Solo) answer with no id: the next reads' log is matched
             # instead (worker._match: a new remote record of this amount, at or after the send).

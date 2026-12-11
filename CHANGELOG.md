@@ -1,6 +1,13 @@
 # Changelog
 
-## 0.4.0b2 (unreleased)
+## 0.4.0b3 (unreleased)
+
+History fix found live at Mercer Island. No hub or SDK changes; still bdh-sdk 0.67.0b2.
+
+- PetKit's record ids are only unique within a day (a scheduled meal is `s<seconds of day>` every day, a remote feed `r<seconds of day>-N`). Kept history rows are now keyed by day and id, so today's planned Dinner no longer replaces yesterday's. Rows kept by 0.4.0b2 are re-keyed in place on first open; a past row that 0.4.0b2 already overwrote can't be brought back.
+- A feed is never matched to another day's record with the same id: with a PetKit answer id, only a record from the send's day on is the feed's; without one, a record a feed matched yesterday no longer blocks today's record with the same id.
+
+## 0.4.0b2
 
 Fixes from the first real feeds at Mercer Island (Fresh Element Solo). No hub or SDK changes; still bdh-sdk 0.67.0b2.
 
