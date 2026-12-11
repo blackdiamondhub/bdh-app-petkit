@@ -51,12 +51,18 @@ def index(request):
     # The page words a result itself when the hub can't (the sheet timed out, or it stopped asking):
     # it gets the same not-confirmed lines as the hub's answers, from here.
     unconfirmed = {kind or "": text for kind, text in UNCONFIRMED.items()}
+    # And the "Sent" line for a command PetKit took but nothing confirmed before the page stopped asking.
+    sent_lines = {kind or "": text for kind, text in SENT_LINE.items()}
     # The paused line the hub's sheet refused with (the sheet doesn't carry the words to the page).
     paused = PAUSED_ADMIN if is_admin(request) else PAUSED_GUEST
     # What a refusal the page can't act on says (a held update's feed is one): an admin is told where to look.
     not_allowed = NOT_ALLOWED_ADMIN if is_admin(request) else NOT_ALLOWED_DETAIL
+    # A feeder with no Allow control (control_not_approved): this viewer's words; "{feeder}" is filled by the page.
+    not_approved_text = {name: dict(zip(("tone", "words", "detail"), not_approved(name, "{feeder}", is_admin(request)),
+                                        strict=True)) for name in ("feed", "other")}
     return render(request, "petkit/index.html", {"night": is_night(), "unconfirmed": unconfirmed, "paused": paused,
-                                                 "not_allowed": not_allowed})
+                                                 "not_allowed": not_allowed, "not_approved_text": not_approved_text,
+                                                 "sent_lines": sent_lines})
 
 
 def dated(device, twelve, now=None):
@@ -80,7 +86,7 @@ def dated(device, twelve, now=None):
 # "…" only on a word that's still pending.
 
 KINDS = ("feed", "meal_save", "meal_remove", "pause", "resume")
-CONTEXT = {"name": 32, "when": 24, "amount": 24, "day": 9}
+CONTEXT = {"name": 32, "when": 24, "amount": 24, "day": 9, "feeder": 80}
 WAITING = "Waiting for the feeder…"
 # A feed's in-flight words carry no "…" (UX, the one-hold feed): Sending, Sent / Waiting for the feeder.
 FEED_WAITING = "Waiting for the feeder"
@@ -96,9 +102,16 @@ FEED_NOT_SENT_DETAIL = {
     "cap_reached": "Feeding limit reached. Try again later.",
 }
 NOT_ALLOWED = ("not_granted", "guest_not_allowed", "not_shared", "needs_ticket", "bad_ticket", "needs_screen",
-               "control_not_approved", "writes_disabled", "not_admitted", "unknown_control")
+               "writes_disabled", "not_admitted", "unknown_control")
 NOT_ALLOWED_DETAIL = "Not allowed from here."
 NOT_ALLOWED_ADMIN = f"{NOT_ALLOWED_DETAIL} Check PetKit's permissions in {reads.cloud.SETTINGS}."
+# The feeder itself has no Allow control yet (hub reason control_not_approved). Allow control is the feeder's
+# row in Settings → Connectors (hub /appliances/connectors/#control-<key>); an app page can't link there (the
+# hub shell navigates apps only to "/" and /apps/…), so the admin is told where. A guest can't act on it.
+NOT_APPROVED_HEAD = "Not available"
+NOT_APPROVED_ADMIN = {"feed": "Feeding needs “Allow control” for {feeder} in Settings → Connectors.",
+                      None: "Changes need “Allow control” for {feeder} in Settings → Connectors."}
+NOT_APPROVED_GUEST = "Feeding isn't available right now."
 NOT_DONE_DETAIL = "The feeder couldn't do it. Try again."
 REPLACED = ("neutral", "Replaced", "A newer request took its place.")
 # Sent, and final: the hub will learn nothing more (grey ⓘ, no spinner, not an error), with a second
@@ -169,6 +182,16 @@ def _confirmed(kind, ctx):
     return CONFIRMED_BY  # no period: a time follows it on the wall (UX)
 
 
+def not_approved(kind, feeder, admin):
+    """``(tone, words, detail)`` for a feeder with no Allow control: amber for an admin, who can grant it,
+    with where; grey for a guest, who can't."""
+    if not admin:
+        # A guest only ever feeds (schedule actions are admins'); anything else keeps the plain refusal.
+        return ("neutral", NOT_APPROVED_GUEST, "") if kind == "feed" else ("bad", NOT_SENT, NOT_ALLOWED_DETAIL)
+    line = NOT_APPROVED_ADMIN["feed" if kind == "feed" else None]
+    return ("warn", NOT_APPROVED_HEAD, line.format(feeder=feeder or "the feeder"))
+
+
 def _not_sent(kind, reason, admin):
     if reason in NOT_SENT_DETAIL:
         return NOT_SENT_DETAIL[reason]
@@ -180,11 +203,12 @@ def _not_sent(kind, reason, admin):
     return "Try again."
 
 
-def words(kind, state, reason, portions=None, ctx=None, admin=False, final=False):
+def words(kind, state, reason, portions=None, ctx=None, admin=False, final=False, sent=False):
     """``{tone, words, detail}`` for a command of ``kind`` in ``state``. Tone: pending (neutral, a
     spinner), good (green, observed), conf (outlined green, PetKit's word), warn (amber), bad (red),
     sent (grey ⓘ, a final Sent) or neutral (grey). ``final``: the hub's ``final``
-    (a ``dispatched`` that is final is "Sent", with nothing more to wait for)."""
+    (a ``dispatched`` that is final is "Sent", with nothing more to wait for). ``sent``: the page saw this
+    command ``dispatched`` (PetKit took the request), so a timeout is "Sent", not "Not confirmed"."""
     kind = kind if kind in KINDS else None
     ctx = ctx or {}
     day = ctx.get("day")
@@ -205,10 +229,16 @@ def words(kind, state, reason, portions=None, ctx=None, admin=False, final=False
             text = ("sent", "Sent", SENT_LINE[kind])
         else:
             text = ("conf", CONFIRMED[kind], _confirmed(kind, ctx))
+    elif state == "timed_out" and sent:
+        # It reached PetKit (the page saw it dispatched), but no record came back in time: never an
+        # endless wait or an alarm, only where to look (UX, a feeder that returns no record id).
+        text = ("sent", "Sent", SENT_LINE[kind])
     elif state == "timed_out":
         text = ("warn", "Not confirmed", UNCONFIRMED[kind].format(**fill))
     elif state == "refused" and reason == "paused":
         text = ("bad", NOT_SENT, PAUSED_ADMIN if admin else PAUSED_GUEST)
+    elif state == "refused" and reason == "control_not_approved":
+        text = not_approved(kind, ctx.get("feeder"), admin)
     elif state == "refused":
         text = ("bad", NOT_SENT, _not_sent(kind, reason, admin))
     elif state == "failed" and reason == "superseded":
@@ -219,10 +249,10 @@ def words(kind, state, reason, portions=None, ctx=None, admin=False, final=False
     return dict(zip(("tone", "words", "detail"), text, strict=True))
 
 
-def result(res, kind=None, portions=None, ctx=None, admin=False):
+def result(res, kind=None, portions=None, ctx=None, admin=False, sent=False):
     """A :class:`~bdh_sdk.appliances.CommandResult` and the words the page shows for it."""
     return {**res.to_dict(), "final": res.final,
-            "text": words(kind, res.state, res.reason, portions, ctx, admin, final=res.final)}
+            "text": words(kind, res.state, res.reason, portions, ctx, admin, final=res.final, sent=sent)}
 
 
 def _hub(key):
@@ -232,9 +262,16 @@ def _hub(key):
     try:
         out["open"] = [result(c) for c in ap.client.open_commands(key)]
     except (ap.HubError, ValueError) as exc:
-        log.info("Hub feed state unavailable (%s)", getattr(exc, "code", type(exc).__name__))
+        code = getattr(exc, "code", type(exc).__name__)
+        # The page asks every few seconds: say each kind of failure once, not on every ask.
+        if code not in _hub_said:
+            _hub_said.add(code)
+            log.info("Hub feed state unavailable (%s); not logged again", code)
         out["error"] = True
     return out
+
+
+_hub_said = set()
 
 
 @require_POST
@@ -257,6 +294,7 @@ def feed(request):
             or portions not in reads.domain.FEED_CHOICES or (rid is not None and not isinstance(rid, str))):
         return JsonResponse({"error": "Bad request."}, status=400)
     ticket = ap.ticket(request)
+    ctx = {"feeder": _feeder_name(key)}
     if ticket is None:
         return JsonResponse(_refused("needs_ticket", portions, admin))
     try:
@@ -268,14 +306,23 @@ def feed(request):
             # The hub may have taken it: never "Not sent". The page says so and sends nothing again.
             return JsonResponse({"command_id": None, "state": "timed_out", "reason": code, "final": True,
                                  "text": words("feed", "timed_out", code, portions, admin=admin)})
-        return JsonResponse(_refused(code, portions, admin))
-    return JsonResponse(result(res, "feed", portions, admin=admin))
+        return JsonResponse(_refused(code, portions, admin, ctx))
+    return JsonResponse(result(res, "feed", portions, ctx, admin=admin))
 
 
-def _refused(reason, portions, admin):
+def _feeder_name(key):
+    """The connected feeder's name for ``key`` (from this app's own read), or None."""
+    try:
+        feeders = reads.status()["feeders"]
+    except (reads.AppError, KeyError, TypeError):
+        return None
+    return next((f.get("name") for f in feeders if f.get("key") == key), None)
+
+
+def _refused(reason, portions, admin, ctx=None):
     """A refusal before the hub made a command: nothing was sent, and there's nothing to follow."""
     return {"command_id": None, "state": "refused", "reason": reason, "final": True,
-            "text": words("feed", "refused", reason, portions, admin=admin, final=True)}
+            "text": words("feed", "refused", reason, portions, ctx, admin=admin, final=True)}
 
 
 @require_GET
@@ -346,4 +393,4 @@ def command_status(request, command_id):
     kind = request.GET.get("kind")
     return JsonResponse(result(res, kind if kind in KINDS else None,
                                int(portions) if portions in ("1", "2", "3", "4", "5") else None,
-                               context(request.GET), is_admin(request)))
+                               context(request.GET), is_admin(request), sent=request.GET.get("sent") == "1"))

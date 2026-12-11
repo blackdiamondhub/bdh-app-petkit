@@ -13,6 +13,8 @@
   {{ unconfirmed|json_script:"pk-unconfirmed" }}
   {{ paused|json_script:"pk-paused" }}
   {{ not_allowed|json_script:"pk-not-allowed" }}
+{{ not_approved_text|json_script:"pk-not-approved" }}
+{{ sent_lines|json_script:"pk-sent-lines" }}
   <div class="pk-top"><span class="pk-muted" id="sync-label" role="status">Loading</span>
     <button class="pk-text-button" id="refresh" type="button">Refresh</button></div>
   <div class="pk-notice" id="notice" role="alert" hidden></div>

@@ -4,12 +4,17 @@ Every feeder on the account is proposed to the hub (``register``) and stays
 ``proposed`` until an admin connects it in Settings -> Connectors; only then
 is it reported, described and signalled. Nobody can feed a proposed feeder.
 
-A feed ``execute`` sent is *pending* until PetKit's feed log shows a
-dispensed record with the id PetKit returned for that request. Only that
-record is reported with ``command=cmd`` (the hub's "Fed"). No time window or
-amount is ever matched: a scheduled meal, a feed from the PetKit app or a
-late record never counts. Without a match the hub times the command out
-("Not confirmed"). While a feed is pending the poll runs every 15 s.
+A feed ``execute`` sent is *pending* until PetKit's feed log shows its
+dispensed record, and only that record is reported with ``command=cmd`` (the
+hub's "Fed"). When PetKit answered the request with a record id, that id is
+the match. Some feeders (the Fresh Element Solo) answer with none; then the
+match is the first dispensed *remote* record of the same amount, logged at or
+after the send (less :data:`MATCH_SLACK_S`: the log keeps whole minutes in the
+feeder's zone), that wasn't in the log when the feed was sent and that no
+other feed has claimed. A scheduled meal or a feed from the feeder's button
+never counts. Without a match the hub times the command out ("Not
+confirmed"). While a feed is pending the poll runs every
+:data:`FAST_POLL_S` seconds, so "Fed" shows soon after it lands.
 
 On SDK 0.67 every report carries ``sampled_at``: when this poll asked PetKit
 (before the answer, so never later than the values). The hub counts a feed
@@ -19,6 +24,7 @@ next poll.
 """
 
 import inspect
+import itertools
 import logging
 import os
 import threading
@@ -26,17 +32,25 @@ import time
 
 from bdh_sdk import appliances as ap
 
-from . import cloud, contract, gate, reads, snapshot
+from . import cloud, contract, gate, history, reads, snapshot
 
 log = logging.getLogger(__name__)
 
 APP_ID = "petkit"
 TYPE = "pet_feeder/1"
 POLL_S = 120
-FAST_POLL_S = 15
-# Feeds pending a matching record, by PetKit device id: [{"cmd", "record_id", "key", "until"}].
+FAST_POLL_S = 8
+#: A record's log time is a whole minute (and the feeder's clock may be a little off): how far before
+#: the send a record matched without an id may be timed.
+MATCH_SLACK_S = 90
+REMOTE = "Remote"
+# Feeds pending a matching record, by PetKit device id: [{"cmd", "record_id", "key", "until", ...}].
 _pending = {}
 _pending_lock = threading.Lock()
+# Log rows (history.row_key) matched to a feed sent with no id, by device -> the feed's token (never id(),
+# which Python reuses once a command is gone).
+_claimed = {}
+_tokens = itertools.count(1)
 # What this process last told the hub, so signals and descriptors are sent on change only.
 _said = {}
 
@@ -50,16 +64,35 @@ LOGIN = ap.Signal("login_expired", "login_expired", ap.PROBLEM, True, "PetKit: s
                   )))
 
 
-def expect(device_id, cmd, record_id, key, claim=None):
-    """``execute`` sent ``cmd``, and PetKit answered with ``record_id``: watch the feed log for it.
+def expect(device_id, cmd, record_id, key, claim=None, portions=None, sent_at=None, before=None):
+    """``execute`` sent ``cmd``: watch the feed log for its record.
 
+    ``record_id`` is the id PetKit answered with, or None: then the record is matched by ``portions``,
+    ``sent_at`` (when the POST went out) and not being one of ``before`` (the log's rows at the send).
     ``claim`` is the gate claim the send holds; the feed's own dispensed record frees it.
     """
+    now = time.time()
     with _pending_lock:
         _pending.setdefault(str(device_id), []).append(
-            {"cmd": cmd, "record_id": str(record_id), "key": key, "until": cmd.observe_by,
-             "sent_at": time.time(), "claim": claim})
+            {"cmd": cmd, "token": next(_tokens), "record_id": str(record_id) if record_id else None, "key": key,
+             "until": cmd.observe_by, "sent_at": sent_at or now, "claim": claim,
+             "portions": portions, "before": frozenset(before or ())})
     poke()
+
+
+def _match(item, rows, zone, taken):
+    """The log row that is ``item``'s feed, or None. ``taken``: row keys other feeds already have."""
+    if item["record_id"]:
+        return next((row for row in rows if row.get("record_id") == item["record_id"]), None)
+    for row in sorted(rows, key=lambda r: (r.get("date") or "", r.get("time") or "")):  # oldest first
+        rkey = history.row_key(row)
+        if (rkey in taken or rkey in item["before"] or row.get("source") != REMOTE
+                or row.get("outcome") != reads.domain.DISPENSED or row.get("portions") != item["portions"]):
+            continue
+        at = reads.domain.fed_at(row, zone)
+        if at is not None and at >= item["sent_at"] - MATCH_SLACK_S:
+            return row
+    return None
 
 
 def pending():
@@ -92,13 +125,28 @@ def _settle(device, key, read_at):
     waiting = pending().get(device["id"]) or []
     if not waiting:
         return
-    by_id = {row.get("record_id"): row for row in device.get("history") or [] if row.get("record_id")}
+    rows = device.get("history") or []
+    zone = reads.domain.zone_from(device.get("zone"))
+    taken = _claimed.setdefault(device["id"], {})
     for item in waiting:
-        row = by_id.get(item["record_id"])
-        if row is None or row.get("outcome") != "Dispensed" or item["key"] != key or read_at < item["sent_at"]:
+        if item["key"] != key or read_at < item["sent_at"]:
             continue
+        mine = item["token"]
+        row = _match(item, rows, zone, {k for k, owner in taken.items() if owner != mine})
+        if row is None or row.get("outcome") != reads.domain.DISPENSED:
+            continue
+        if not item["record_id"]:
+            # This record is this feed's now: no other feed is matched to it (kept if the report fails).
+            taken[history.row_key(row)] = mine
+            for old in list(taken)[:-50]:
+                del taken[old]
         values = reads.values(device)
-        at = reads.domain.fed_at(row, reads.domain.zone_from(device.get("zone")))
+        at = reads.domain.fed_at(row, zone)
+        if at is not None:
+            # The log keeps whole minutes; the feed can't be before its own send. Without this, a second
+            # feed in the same minute reads as the same last_fed_at, and the hub (observe: changes) never
+            # sees it fed.
+            at = max(at, item["sent_at"])
         values.update(last_fed_at=at, last_fed_portions=row.get("portions"))
         # Its own record says it dispensed: the feed has settled, so the feeder is free again,
         # whether or not the hub took this report.
@@ -146,6 +194,11 @@ def sync_once():
         log.warning("PetKit poll unavailable (%s)", type(exc).__name__)
         snapshot.failure(account, str(exc), cloud.bridge.signed_in(current))
         return []
+    # PetKit's log covers only today: the page shows the week this app has kept.
+    for entry in devices:
+        device = entry["public"]
+        device["history"] = history.week(device["id"], device.get("history") or [],
+                                         reads.domain.zone_from(device.get("zone")))
     snapshot.ok(account, devices)
     keys = []
     for entry in devices:

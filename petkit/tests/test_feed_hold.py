@@ -212,6 +212,29 @@ class HoldFeedTests(ConnectorCase):
         self.assertEqual(self.state(again), ("dispatched", None))
         self.assertEqual(len(self.vendor.writes), 2)
 
+    def test_the_mi_feeder_with_no_record_id_is_fed_and_free_again_at_once(self):
+        # Recorded MI response (Fresh Element Solo, 2026-12-10): the manual feed answers None.
+        self.cloud.feed_answer = None
+        first = self.hold(1)
+        self.assertEqual(self.state(first), ("dispatched", None))
+        worker.sync_once()
+        self.assertEqual(self.state(first), ("observed", None))
+        self.assertFalse(self.gate.in_flight("123"))
+        again = self.hold(1)
+        self.assertEqual(self.state(again), ("dispatched", None))
+        worker.sync_once()
+        self.assertEqual(self.state(again), ("observed", None))  # its own, newer record
+        self.assertEqual(len(self.vendor.writes), 2)
+
+    def test_with_no_record_id_and_no_record_the_lock_holds_until_the_window_ends(self):
+        self.cloud.feed_answer, self.cloud.dispense = None, False
+        first = self.hold(1)
+        worker.sync_once()
+        self.assertEqual(self.state(self.hold(1)), ("refused", "busy"))
+        self.hub.advance(240)  # past observe_by: the hub ends it; the page says Sent · Check the bowl
+        self.assertEqual(self.state(first), ("timed_out", None))
+        self.assertEqual(self.state(self.hold(1)), ("dispatched", None))
+
     def test_a_second_hold_while_one_is_in_flight_is_refused_with_no_write(self):
         self.cloud.dispense = False  # the feeder hasn't logged it yet
         first = self.hold(1)
@@ -243,15 +266,6 @@ class HoldFeedTests(ConnectorCase):
         self.assertTrue(self.gate.in_flight("123"))
         self.assertEqual(self.state(self.hold(1)), ("refused", "busy"))
         self.assertEqual(len(self.vendor.writes), 1)
-
-    def test_no_record_id_is_never_fed_and_holds_until_the_window_ends(self):
-        self.cloud.feed_answer = None
-        res = self.hold(1)
-        worker.sync_once()
-        self.assertEqual(self.state(res), ("dispatched", None))
-        self.assertTrue(self.gate.in_flight("123"))
-        self.hub.advance(240)  # past observe_by (send_by + 180 s)
-        self.assertFalse(self.gate.in_flight("123"))
 
     def test_a_feeder_that_cant_feed_refuses_without_writing_or_holding(self):
         for state, model, reason in (({"pim": 0}, "d4", "offline"), ({"feeding": 1}, "d4", "busy"),

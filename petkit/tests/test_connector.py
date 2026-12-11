@@ -11,7 +11,7 @@ import asyncio
 import tempfile
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock, skipUnless
@@ -42,6 +42,7 @@ from petkit.connector import (
     contract,
     domain,
     gate,
+    history,
     reads,
     snapshot,
     worker,
@@ -80,6 +81,7 @@ class FakeCloud:
         self.model = "d4"
         self.sn = "private-serial"
         self.device_id = 123
+        self.name = "Kitchen feeder"
         self.state = {}
         self.records = [record("old1", 30000, day="20261130")]
         self.days = plan()
@@ -99,10 +101,10 @@ class FakeCloud:
         for day, item in self.records:
             blocks.setdefault(day, []).append(item)
         return Feeder(
-            id=self.device_id, name="Kitchen feeder", firmware="1", hardware=1, sn=self.sn,
+            id=self.device_id, name=self.name, firmware="1", hardware=1, sn=self.sn,
             secret="private-device-secret", locale="America/Los_Angeles",
             state={"pim": 1, "overall": 0, "food": 1, "feeding": 0, "desiccantLeftDays": 24, **self.state},
-            device_nfo=Device(createdAt=0, deviceId=self.device_id, deviceName="Kitchen feeder",
+            device_nfo=Device(createdAt=0, deviceId=self.device_id, deviceName=self.name,
                               deviceType=self.model, groupId=1, type=4, typeCode=0, uniqueId="private-unique"),
             feed_plan=FeedPlan(feedDailyList=self.days),
             device_records=FeederRecord(feed=[{"day": int(d), "items": items} for d, items in blocks.items()]),
@@ -119,8 +121,15 @@ class FakeCloud:
         if self.fail_feed is not None:
             raise self.fail_feed
         if self.dispense:
-            rid = self.feed_answer or f"auto{len(self.feeds)}"
-            self.records.append(record(rid, 30000 + 60 * len(self.feeds), amount))
+            if self.feed_answer is None:
+                # As the MI Fresh Element Solo (2026-12-10): no id in the answer; the log's own record
+                # (with an id of its own) is a remote feed with no name, at the feeder's current minute.
+                at = datetime.now(ZONE)
+                day, item = record(f"log{len(self.feeds)}", at.hour * 3600 + at.minute * 60, amount)
+                item["name"] = None
+                self.records.append((day, item))
+            else:
+                self.records.append(record(self.feed_answer, 30000 + 60 * len(self.feeds), amount))
         return self.feed_answer
 
     async def save_plan(self, client, device_id, days, send):
@@ -148,10 +157,13 @@ class ConnectorCase(SimpleTestCase):
             (cloud, "bridge", bridge), (cloud, "credentials", lambda: CREDENTIALS),
             (cloud, "read", self.cloud.read), (cloud, "feed", self.cloud.feed),
             (cloud, "save_plan", self.cloud.save_plan), (gate, "gate", self.gate),
+            (history, "store", history.History(Path(tempfile.mkdtemp(prefix="petkit-hist-")) / "h.sqlite3")),
         ):
             patcher = mock.patch.object(target, attr, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        worker._claimed.clear()
+        self.addCleanup(worker._claimed.clear)
         bridge.call(lambda client: _noop(), CREDENTIALS)  # start the bridge loop outside any test timing
         self.addCleanup(bridge._loop.call_soon_threadsafe, bridge._loop.stop)
         snapshot.clear()
@@ -269,14 +281,92 @@ class FeedTests(ConnectorCase):
         self.hub.advance(400)
         self.assertEqual(self.state(res), ("timed_out", None))
 
-    def test_a_feed_without_a_record_id_is_never_reported_as_fed(self):
+    def test_a_feed_without_a_record_id_is_fed_by_its_own_new_remote_record(self):
+        # The MI Fresh Element Solo answers a manual feed with nothing (live, 2026-12-10 4:16 pm): its
+        # own log record, remote and of the amount sent, is what makes it "Fed".
         self.cloud.feed_answer = None
-        res = self.feed(1)
+        res = self.feed(2)
         self.assertEqual(self.state(res), ("dispatched", None))
-        worker.sync_once()  # the feed is dispensed, but nothing ties it to the command
-        self.assertEqual(self.state(res), ("dispatched", None))
+        self.assertTrue(self.gate.in_flight("123"))
+        worker.sync_once()
+        self.assertEqual(self.state(res), ("observed", None))
+        self.assertEqual(self.hub.appliances[self.key]["values"]["last_fed_portions"], 2)
+        self.assertFalse(self.gate.in_flight("123"))  # settled: the feeder is free at once
         self.assertEqual(worker.pending(), {})
-        self.assertFalse(any(r.get("command_id") for r in self.hub.reports if r["op"] == "report"))
+
+    def test_a_feed_without_a_record_id_never_takes_a_record_that_isnt_its_own(self):
+        # Negative controls, one at a time: each new record differs from the sent feed in one way.
+        now = datetime.now(ZONE)
+        at = now.hour * 3600 + now.minute * 60
+        cases = {
+            "other amount": {"seconds": at, "amount": 30},
+            "schedule": {"seconds": at, "src": 1},
+            "feeder button": {"seconds": at, "src": 4},
+            "before the send": {"seconds": max(0, at - 600)},
+            "not dispensed": {"seconds": at, "dispensed": False},
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.cloud.feed_answer, self.cloud.dispense = None, False
+                res = self.feed(2)
+                kw.setdefault("amount", 20)
+                self.cloud.records.append(record(f"x-{name}", **kw))
+                worker.sync_once()
+                self.assertEqual(self.state(res), ("dispatched", None))
+                self.assertFalse(any(r.get("command_id") for r in self.hub.reports if r["op"] == "report"))
+                self.assertTrue(self.gate.in_flight("123"))  # held until the window: never a double feed
+
+    def test_a_record_already_in_the_log_at_the_send_is_never_the_feeds(self):
+        now = datetime.now(ZONE)
+        self.cloud.records.append(record("earlier", now.hour * 3600 + now.minute * 60, 20))
+        worker.sync_once()
+        self.cloud.feed_answer, self.cloud.dispense = None, False
+        res = self.feed(2)
+        worker.sync_once()
+        self.assertEqual(self.state(res), ("dispatched", None))
+
+    def test_a_record_one_feed_matched_is_never_matched_to_the_next(self):
+        self.cloud.feed_answer = None
+        first = self.feed(2)
+        worker.sync_once()
+        self.assertEqual(self.state(first), ("observed", None))
+        self.cloud.dispense = False
+        self.clock[0] += 300  # past base feed's two-minute floor
+        self.hub.advance(300)
+        # PetKit's log lags: the read before the second feed doesn't show the first one's record yet.
+        with mock.patch.object(write, "history", SimpleNamespace(row_key=lambda row: "lagged")):
+            second = self.feed(2)
+        self.assertEqual(self.state(second), ("dispatched", None))
+        found, real = [], worker._match
+
+        def match(*args):
+            found.append(real(*args))
+            return found[-1]
+
+        # (The fake hub's clock ran ahead for its rate floor, so check the match itself, not the hub.)
+        with mock.patch.object(worker, "_match", match):
+            worker.sync_once()
+        self.assertEqual(found, [None])
+        self.assertEqual(self.state(second), ("dispatched", None))
+
+    def test_the_poll_is_fast_while_a_feed_waits(self):
+        self.assertLessEqual(worker.FAST_POLL_S, 10)
+        self.assertGreaterEqual(worker.FAST_POLL_S, 5)
+
+    def test_the_page_keeps_past_days_after_petkits_log_moves_on(self):
+        # PetKit's log covers only the feeder's today: yesterday's rows must come from the app's own store.
+        yesterday = (datetime.now(ZONE) - timedelta(days=1)).strftime("%Y%m%d")
+        self.cloud.records = [record("y1", 30000, day=yesterday)]
+        worker.sync_once()
+        self.cloud.records = [record("t1", 30000)]  # the next day's read: yesterday is gone from PetKit
+        worker.sync_once()
+        shown = {(row["date"], row["record_id"]) for row in reads.status()["feeders"][0]["history"]}
+        self.assertIn((yesterday, "y1"), shown)
+        self.assertEqual(len([r for r in shown if r[1] == "t1"]), 1)
+        worker.sync_once()  # read again: still one row each
+        rows = reads.status()["feeders"][0]["history"]
+        self.assertEqual(sorted(r["record_id"] for r in rows), ["t1", "y1"])
 
     def test_a_feeder_that_cant_feed_refuses_without_writing_and_gives_the_cooldown_back(self):
         cases = (

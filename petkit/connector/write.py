@@ -23,8 +23,9 @@ whatever ended the attempt: a refusal, an error, or the bridge's timeout
 cancelling it (the release runs on the cloud loop, in the operation's own
 ``finally``). Once the POST has started it stays. A refusal at 1-4 is a
 ``Refused``; after preflight this never refuses, and an attempt that sent
-nothing or may have sent ends uncertain. "Fed" comes later, from the worker,
-and only for the feed record PetKit tied to this request.
+nothing or may have sent ends uncertain. "Fed" comes later, from the worker: the feed record PetKit
+tied to this request, or, when PetKit answers with no id, the first new remote record of the same
+amount logged at or after the send (``worker._match``).
 
 Schedule edits (admin only, held on the hub's screen) re-read the plan,
 check it is the revision the admin saw, and save it once.
@@ -34,10 +35,11 @@ import asyncio
 import contextvars
 import functools
 import logging
+import time
 
 from bdh_sdk import appliances as ap
 
-from . import cloud, domain, gate, reads
+from . import cloud, domain, gate, history, reads
 from .errors import AppError
 
 log = logging.getLogger(__name__)
@@ -103,12 +105,15 @@ def execute(appliance, cmd):
             gate.gate.sent(pin[1], cmd.value)
         except gate.GateError:
             pass
+        from . import worker
         if record_id:
-            from . import worker
             worker.expect(pin[1], cmd, record_id, appliance.key, claim=state["claim"])
         else:
-            # Nothing can settle it: the feeder stays taken until the observe window ends.
-            log.info("%s: PetKit returned no feed record id; the hub can't be told it was fed", appliance.key)
+            # Some feeders (the Fresh Element Solo) answer with no id: the next reads' log is matched
+            # instead (worker._match: a new remote record of this amount, at or after the send).
+            log.info("%s: PetKit returned no feed record id; matching the feed log instead", appliance.key)
+            worker.expect(pin[1], cmd, None, appliance.key, claim=state["claim"],
+                          portions=cmd.value, sent_at=state.get("post_at"), before=state.get("before"))
         return ap.Accepted("Sent to the feeder.")
     # A plan has no sensor to read it back against (observe=None). Only PetKit's own "success"
     # answer makes it SDK 0.67's Confirmed ("Confirmed by PetKit"); an ambiguous answer is only
@@ -172,6 +177,7 @@ async def _at_write(ctx, cmd, current, state):
         raise cloud.NotSent("the account changed while the hub answered")
     if ap._clock() >= cmd.send_by:
         raise cloud.NotSent("the command's send-by time passed")
+    state["post_at"] = time.time()  # what a feed with no record id is matched from
 
 
 async def _feed(client, pin, cmd, ctx, state):
@@ -192,6 +198,8 @@ async def _feed(client, pin, cmd, ctx, state):
     if state["claim"] is None:
         raise _Refuse("busy", "A feed is still on its way." if cmd.control == HOLD else
                       "Wait for the last feed to finish, and two minutes between feeds.")
+    # The remote feeds already in the log: a feed with no record id is never matched to one of these.
+    state["before"] = {history.row_key(row) for row in device.get("history") or []}
     await _permit(ctx, cmd, state)
     return await cloud.feed(client, pin[1], cmd.value * 10, state["send"])
 

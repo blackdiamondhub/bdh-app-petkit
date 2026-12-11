@@ -17,6 +17,9 @@ CUP_PER_PORTION = {"d4": Decimal("0.1"), "d4h": Decimal("0.1")}
 FEED_CHOICES = range(1, 6)
 MODEL_NAMES = {"d4": "Fresh Element Solo"}
 DISPENSED = "Dispensed"
+UNCONFIRMED = "Unconfirmed"
+#: A meal later today that PetKit has logged but not run yet (UX: grey "Later today", never "Unconfirmed").
+UPCOMING = "Later today"
 DAY_NAMES = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
 ITEM_KEYS = frozenset({
     "amount", "amount1", "amount2", "deviceId", "deviceType", "id", "name", "petAmount", "time",
@@ -89,6 +92,7 @@ def live(device, now=None):
     # Applied when read, so a snapshot cached before this rule also shows the fixed name.
     model = device.get("model")
     return {**device, "name": display_name(device.get("name"), model),
+            "history": upcoming(device.get("history") or [], zone, now),
             "amount_choices": amount_choices(device.get("model_code")),
             "next_meal": next_meal(rows, now), "today": meals_today(rows, device.get("history") or [], now),
             # Today in the feeder's zone, as the schedule numbers days (1 = Sunday).
@@ -317,7 +321,7 @@ def history_rows(feeder):
     for block in records.feed or []:
         for item in block.items or []:
             state = item.state
-            outcome = "Unconfirmed"
+            outcome = UNCONFIRMED
             if item.status == 1:
                 outcome = "Cancelled"
             elif state is not None:
@@ -364,6 +368,23 @@ def last_fed(device):
             if at is not None:
                 return at, row.get("portions")
     return None, None
+
+
+def upcoming(history, zone, now):
+    """``history`` with today's not-yet-due, unresolved rows marked :data:`UPCOMING`, not unconfirmed.
+
+    Applied when read, and reversible: a snapshot or stored row already marked upcoming turns back to
+    "Unconfirmed" once its time (or its day) passes with no result.
+    """
+    today, clock = now.strftime("%Y%m%d"), now.strftime("%H:%M")
+
+    def mark(row):
+        if row.get("outcome") not in (UNCONFIRMED, UPCOMING):
+            return row
+        later = row.get("date") == today and len(row.get("time") or "") == 5 and row["time"] > clock
+        return {**row, "outcome": UPCOMING if later else UNCONFIRMED}
+
+    return [mark(row) for row in history]
 
 
 def meals_today(rows, history, now):

@@ -11,6 +11,7 @@ a few cases rewrite that JSON in flight (two feeders, a hub limit) rather than f
 import json
 import os
 import time
+from datetime import datetime, timedelta
 from unittest import mock, skipUnless
 from urllib.parse import parse_qs, urlsplit
 
@@ -20,7 +21,7 @@ from django.test import tag
 from django.urls import reverse
 
 from petkit.connector import cloud, reads, snapshot
-from petkit.tests.test_connector import CREDENTIALS, FakeCloud
+from petkit.tests.test_connector import CREDENTIALS, ZONE, FakeCloud, record
 from petkit.ui import views
 
 KEY = "kitchen_feeder"
@@ -542,6 +543,102 @@ class BrowserTests(StaticLiveServerTestCase):
         head = self.page.locator(f"{slot} strong").bounding_box()
         detail = self.page.locator(f"{slot} .pk-detail").bounding_box()
         self.assertGreaterEqual(detail["y"], head["y"] + head["height"] - 1)
+
+    # -- 0.4.0b2: Mercer Island's feeder, from its recorded responses ---------------------------------
+
+    def mi(self):
+        """MI's recorded state (live read 2026-12-10 4:40 pm PT): a Fresh Element Solo, one Dinner of 5 portions
+        every day, a remote feed of 1 portion logged with no name (its POST answered None), and the Dinner
+        still to come listed in PetKit's log with no result. The times move with the run's clock (MI: 16:16
+        and 17:22 read at 16:40): the remote feed 20 minutes ago, Dinner 65 minutes ahead. Yesterday and the
+        day before are what the app's week store keeps (PetKit itself returns only today)."""
+        self.cloud.name = "Fresh Element Solo"
+        now = datetime.now(ZONE)
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+        def sec(at):
+            return at.hour * 3600 + at.minute * 60
+
+        ago = sec(max(now - timedelta(minutes=20), midnight))
+        dinner = sec(min(now + timedelta(minutes=65), midnight + timedelta(hours=23, minutes=59)))
+        self.cloud.days = [{"repeats": day, "suspended": 0, "totalAmount": 50, "count": 1,
+                            "items": [{"id": dinner, "time": dinner, "name": "Dinner", "amount": 50,
+                                       "petAmount": [], "deviceId": 123, "deviceType": 4}]} for day in range(1, 8)]
+        today, yesterday, before = (f"{(now - timedelta(days=n)):%Y%m%d}" for n in range(3))
+        remote = record("mi-remote", ago, 10, day=today)
+        remote[1]["name"] = None
+        planned = (today, {"id": "mi-dinner", "name": "Dinner", "time": dinner, "amount": 50, "src": 1})
+        y_dinner = record("y-dinner", 17 * 3600 + 22 * 60, 50, src=1, day=yesterday)
+        y_dinner[1]["name"] = "Dinner"
+        y_remote = record("y-remote", 16 * 3600 + 16 * 60, 10, day=yesterday)
+        y_remote[1]["name"] = None
+        skipped = record("b-dinner", 17 * 3600 + 22 * 60, 50, src=1, dispensed=False, day=before)
+        skipped[1].update(name="Dinner", state={"errCode": 10, "result": 8})
+        self.cloud.records = [remote, planned, y_dinner, y_remote, skipped]
+
+    def test_mi_history_shows_the_planned_dinner_as_later_today_and_the_past_days(self):
+        self.mi()
+        self.prime()
+        for width in (390, 1280, 1440, 1680, 1920):
+            with self.subTest(width=width):
+                self.page = self.new_page(width, 844 if width < 600 else 1080)
+                self.rewrite(self.ready())
+                self.open(shell=True, tab="history")
+                text = self.page.locator("#record-list").inner_text()
+                self.assertIn("Later today", text)
+                self.assertNotIn("Unconfirmed", text)
+                self.assertIn("Yesterday", text)
+                self.assertIn("Skipped", text)
+                self.assertEqual(self.page.evaluate(OVERFLOW), [])
+                self.shot(f"mi-recorded-history-{width}")
+                for tab in ("today", "schedule"):
+                    self.page.click(f"#tab-{tab}")
+                    self.page.wait_for_timeout(200)
+                    self.assertEqual(self.page.evaluate(OVERFLOW), [])
+                    self.shot(f"mi-recorded-{tab}-{width}")
+
+    def test_mi_a_feed_ends_fed_or_sent_never_on_a_spinner(self):
+        self.mi()
+        self.prime()
+        self.answer()
+        for end, words, tone in ((("observed", None), "Fed", "good"),
+                                 (("timed_out", None, True), "Sent Check the bowl to be sure.", "sent")):
+            for width in (1920, 390):
+                with self.subTest(end=end[0], width=width):
+                    self.states.clear()
+                    self.page = self.new_page(width, 844 if width < 600 else 1080)
+                    self.rewrite(self.ready())
+                    self.open(shell=True)
+                    self.go()
+                    self.shows("#result", "Sending")
+                    self.shot(f"mi-recorded-feed-1-sending-{width}")
+                    self.states["cmd-1"] = ("dispatched", None)
+                    self.shows("#result", "Waiting for the feeder")
+                    self.shot(f"mi-recorded-feed-2-waiting-{width}")
+                    self.states["cmd-1"] = end
+                    self.page.wait_for_function(f"document.getElementById('result').dataset.tone === '{tone}'")
+                    self.assertTrue(self.line("#result").startswith(words), self.line("#result"))
+                    self.assertEqual(self.page.locator("#result .pk-spinner").count(), 0)
+                    self.page.wait_for_function("!document.getElementById('feed-go').disabled")
+                    self.shot(f"mi-recorded-feed-3-{end[0]}-{width}")
+
+    def test_mi_a_feeder_without_allow_control_tells_the_admin_what_and_where(self):
+        self.mi()
+        self.prime()
+        for width in (1920, 390):
+            with self.subTest(width=width):
+                self.page = self.new_page(width, 844 if width < 600 else 1080)
+                self.rewrite(self.ready())
+                self.open(shell=True)
+                self.page.evaluate("() => { window.__reject = { code: 'control_not_approved', message: 'x' }; }")
+                self.go()
+                self.shows("#result", "Not available")
+                self.assertEqual(self.line("#result"), "Not available Feeding needs “Allow control” for "
+                                                       "Fresh Element Solo in Settings → Connectors.")
+                self.assertEqual(self.page.locator("#result").get_attribute("data-tone"), "warn")
+                self.assertNotIn("Settings → Apps", self.line("#result"))
+                self.assertEqual(self.page.evaluate(OVERFLOW), [])
+                self.shot(f"mi-recorded-not-approved-admin-{width}")
 
     def schedule_page(self, width, newer):
         self.prime()

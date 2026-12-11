@@ -242,6 +242,11 @@ class ResultWordsTests(SimpleTestCase):
                     full = f'{text["words"]} {text["detail"]}'
                     count += 1
                     self.assertTrue(text["words"])
+                    if state == "refused" and reason == "control_not_approved" and kind == "feed":
+                        # A guest on a feeder with no Allow control: grey, one line (UX), never "Not sent".
+                        self.assertEqual((text["tone"], text["words"], text["detail"]),
+                                         ("neutral", views.NOT_APPROVED_GUEST, ""))
+                        continue
                     self.assertIn(text["tone"], tones[state])
                     # No reason codes, nothing about the hub's parts or an admin's settings: guests read these.
                     self.assertNotIn("_", full)
@@ -318,8 +323,11 @@ class ResultWordsTests(SimpleTestCase):
         for kind, state, reason, res in self.combos():
             with self.subTest(kind=kind, state=state, reason=reason):
                 full = " ".join(views.result(res, kind, 1, CTX, admin=True)["text"].values())
-                self.assertEqual("Settings" in full, state == "refused" and reason in views.NOT_ALLOWED)
-                self.assertNotIn("connector", full.lower())
+                self.assertEqual("Settings" in full,
+                                 state == "refused" and reason in (*views.NOT_ALLOWED, "control_not_approved"))
+                # The one place an admin is sent to Connectors: the feeder's Allow control lives there.
+                if reason != "control_not_approved":
+                    self.assertNotIn("connector", full.lower())
 
     def test_each_command_reads_differently_from_feeding(self):
         """The class of bug: a schedule change worded as a feed ("Fed", "Check the bowl")."""

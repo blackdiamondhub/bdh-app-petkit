@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0b2 (unreleased)
+
+Fixes from the first real feeds at Mercer Island (Fresh Element Solo). No hub or SDK changes; still bdh-sdk 0.67.0b2.
+
+- A feed PetKit answers with no record id (the Solo always does) is matched in the feed log instead: the oldest remote, dispensed record of the same portions, logged at or after the send (90 s slack for the log's whole minutes), that wasn't in the log at the send and isn't another feed's. It then reads "Fed". The poll runs every 8 s while a feed waits. The one-feed lock is unchanged.
+- The reported `last_fed_at` is never before the send, so a second feed in the same log minute still reads Fed (the hub observes `last_fed_at` changing).
+- A feed PetKit took (dispatched) that the hub can't confirm by the end of its window now ends grey "Sent" / "Check the bowl to be sure.", not amber "Not confirmed".
+- History keeps a rolling 7 days in the app's own store (`/data/.petkit/history.sqlite3`), deduped by record id; PetKit itself returns only today. Past days read "Yesterday …", "Wed, Dec 9 …".
+- A meal later today that PetKit lists with no result reads grey "Later today", not "Unconfirmed". It turns "Unconfirmed" once its time passes with no result.
+- A feeder with no "Allow control" (hub reason `control_not_approved`): admins get amber "Not available" / "Feeding needs “Allow control” for <feeder> in Settings → Connectors."; guests get grey "Feeding isn't available right now.". Shown when a feed is refused; showing it at page load needs the approval state from the hub (follow-up).
+- "Hub feed state unavailable (<code>)" is logged once per code, not on every page poll.
+
 ## 0.3.0b2 (unreleased)
 
 Built for bdh-sdk 0.67.0b1 and still runs on 0.66 (same floor, bdh-sdk>=0.66.0b3; 0.67 features are detected).

@@ -84,6 +84,8 @@
   // The hub's not-confirmed lines per command (views.UNCONFIRMED), for when the page words a
   // result itself: the sheet timed out, or the page stopped asking before a final answer.
   const UNCONFIRMED = JSON.parse(document.getElementById("pk-unconfirmed").textContent);
+  // views.SENT_LINE: what a command PetKit took says when nothing more will be known.
+  const SENT_LINES = JSON.parse(document.getElementById("pk-sent-lines").textContent);
   const notConfirmed = (kind, ctx = {}) => ({ tone: "warn", words: "Not confirmed",
     detail: (UNCONFIRMED[kind] || UNCONFIRMED[""]).replace("{day}", ctx.day || "That day") });
   // How many times a command's status is asked for before the page stops and says Not confirmed.
@@ -95,7 +97,13 @@
   // A refusal this person can't act on here (not allowed, a held update): an admin is told where to look.
   const NOT_ALLOWED_TEXT = JSON.parse(document.getElementById("pk-not-allowed").textContent);
   const NOT_ALLOWED = ["not_granted", "guest_not_allowed", "not_shared", "needs_ticket", "bad_ticket",
-    "needs_screen", "control_not_approved", "writes_disabled", "not_admitted", "unknown_control"];
+    "needs_screen", "writes_disabled", "not_admitted", "unknown_control"];
+  // The feeder has no Allow control (control_not_approved): this viewer's words (views.not_approved).
+  const NOT_APPROVED = JSON.parse(document.getElementById("pk-not-approved").textContent);
+  const notApproved = (device, kind = "feed") => {
+    const text = NOT_APPROVED[kind === "feed" ? "feed" : "other"];
+    return { ...text, detail: text.detail.replace("{feeder}", (device && device.name) || "the feeder") };
+  };
   const PAUSE_WAIT = 60000;
   let pausedUntil = 0;
   function pauseFeed() { pausedUntil = Date.now() + PAUSE_WAIT; setTimeout(rerender, PAUSE_WAIT + 50); }
@@ -326,6 +334,7 @@
   function statusUrl(entry) {
     const query = new URLSearchParams({ kind: entry.kind });
     if (entry.portions) query.set("portions", String(entry.portions));
+    if (entry.sent) query.set("sent", "1");
     Object.keys(entry.ctx || {}).forEach((key) => { if (entry.ctx[key]) query.set(key, entry.ctx[key]); });
     return `${app.dataset.commandUrl.replace("ID", encodeURIComponent(entry.command_id))}?${query}`;
   }
@@ -335,6 +344,8 @@
     for (let tries = 0; tries < POLL_TRIES && !entry.final; tries += 1) {
       try {
         const res = await request(statusUrl(entry));
+        // PetKit took it: from here a timeout is "Sent · Check the bowl", never "Not confirmed".
+        if (res.state === "dispatched") entry.sent = true;
         const was = JSON.stringify(entry.text);
         const text = { ...res.text, cause: causeOf(entry, res), at: res.at };
         entry.text = text;
@@ -358,7 +369,8 @@
       // The page stopped asking without a final answer: say so, give the controls back, and send
       // nothing again (the hub may still carry it out).
       entry.final = true;
-      entry.text = notConfirmed(entry.kind, entry.ctx);
+      entry.text = entry.sent ? { tone: "sent", words: "Sent", detail: SENT_LINES[entry.kind] || SENT_LINES[""] }
+        : notConfirmed(entry.kind, entry.ctx);
       if (latestIn(entry.slot) === entry) showResult(entry.slot, entry.text);
       rerender();
     }
@@ -397,6 +409,10 @@
       showResult(slot, { tone: "bad", words: "Not sent", detail: PAUSED, cause: "paused" });
       return;
     }
+    if (code === "control_not_approved") {
+      showResult(slot, notApproved(feeder(), kind));
+      return;
+    }
     // Never the hub's own message: it can name reasons a guest shouldn't see.
     showResult(slot, { tone: "bad", words: "Not sent", detail: "Try again." });
   }
@@ -413,6 +429,7 @@
       held[slot] = before;
       const entry = { command_id: res.command_id, key: device.key, kind, slot, at: now(), final: false,
         ctx: {}, ...extra };
+      entry.ctx = { ...(entry.ctx || {}), feeder: device.name || "" };
       entry.text = { tone: "pending", words: SENDING[kind](entry.ctx), detail: "" };
       mine.unshift(entry);
       showResult(slot, entry.text);
@@ -441,7 +458,7 @@
     asking = true;
     showResult("today", null);
     const before = JSON.parse(JSON.stringify(device));
-    const ctx = { amount: cupsFor(device, want.portions) || "" };
+    const ctx = { amount: cupsFor(device, want.portions) || "", feeder: device.name || "" };
     try {
       const rid = newId();
       const minted = await window.bdh.ticket({ key: want.key, control: "petkit_feed", value: want.portions, request_id: rid });
@@ -458,7 +475,8 @@
       else refresh();
     } catch (error) {
       const code = error && error.code;
-      if (NOT_ALLOWED.includes(code)) showResult("today", { tone: "bad", words: "Not sent", detail: NOT_ALLOWED_TEXT });
+      if (code === "control_not_approved") showResult("today", notApproved(device));
+      else if (NOT_ALLOWED.includes(code)) showResult("today", { tone: "bad", words: "Not sent", detail: NOT_ALLOWED_TEXT });
       else if (error && !code) showResult("today", notConfirmed("feed", ctx));
       else sheetError(error, "feed", "today", ctx);
     } finally {
@@ -533,7 +551,7 @@
     const list = $("record-list");
     clear(list);
     const records = device ? device.history : [];
-    if (!records.length) list.appendChild(node("p", "No records today.", "pk-note"));
+    if (!records.length) list.appendChild(node("p", "No feeds in the last 7 days.", "pk-note"));
     records.forEach((record) => {
       const row = node("div", "", "pk-record-row");
       row.appendChild(node("span", record.when || `${record.date} ${record.time}`, "pk-muted pk-when"));

@@ -132,9 +132,9 @@ def shape(value, depth=0):
 def record_id(response):
     """The feed record id PetKit returned for one manual feed, or None.
 
-    Only an explicit id ties a later feed-log record to this request. With
-    none, the connector never reports the feed against the hub command, so
-    the hub shows "Not confirmed" rather than guessing from times or amounts.
+    An explicit id ties a later feed-log record to this request. With none (the
+    Fresh Element Solo answers with nothing), the worker matches the log by
+    source, amount and time instead (``worker._match``).
     """
     if isinstance(response, dict):
         for name in ("id", "recordId", "feedId"):
