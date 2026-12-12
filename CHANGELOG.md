@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.4.0b3 (unreleased)
+## 0.4.0
+
+Stable, on bdh-sdk 0.67.1 (needs 0.67.1 or later; 0.67.0 was published early, before review). Everything from 0.4.0b1 to 0.4.0b3; no code
+changes since 0.4.0b3. The release workflow is back on `app-release.yml@v0`.
+
+## 0.4.0b3
 
 History fix found live at Mercer Island. No hub or SDK changes; still bdh-sdk 0.67.0b2.
 
