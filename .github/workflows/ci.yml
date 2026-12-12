@@ -15,7 +15,7 @@ jobs:
           python-version: "3.12"
       - name: Install test dependencies
         run: |
-          python -m pip install "bdh-sdk[runtime] @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.67.0/bdh_sdk-0.67.0-py3-none-any.whl"
+          python -m pip install "bdh-sdk[runtime] @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.67.1/bdh_sdk-0.67.1-py3-none-any.whl"
           python -m pip install -e ".[test]"
           python -m playwright install --with-deps chromium
       - name: Check and test
@@ -30,7 +30,7 @@ jobs:
     uses: blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0
     with:
       app_id: petkit
-      # Hub main pins bdh-sdk 0.66.0b4 until it moves to 0.67.0 (with the vid gate); an empty sdk_ref
-      # would test against that pin, which this app's bdh-sdk>=0.67.0 can't install on. Drop this
-      # once hub main pins 0.67.0 or later.
-      sdk_ref: v0.67.0
+      # Hub main pins bdh-sdk 0.66.0b4 until it moves to 0.67.1 (with the vid gate); an empty sdk_ref
+      # would test against that pin, which this app's bdh-sdk>=0.67.1 can't install on. Drop this
+      # once hub main pins 0.67.1 or later.
+      sdk_ref: v0.67.1
